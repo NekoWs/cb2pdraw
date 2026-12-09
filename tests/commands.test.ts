@@ -57,6 +57,20 @@ describe('lexArgs', () => {
     expect(lexArgs('"a\\qb"')[0]!.text).toBe('aqb');
   });
 
+  it('treats single-quoted strings as literal quoted tokens (MOD expression convention)', () => {
+    expect(lexArgs("'s1=t;s2=0;dis=2' 0.3")).toEqual([
+      { text: 's1=t;s2=0;dis=2', quoted: true },
+      { text: '0.3', quoted: false },
+    ]);
+    // spaces inside single quotes are protected, like double quotes
+    expect(lexArgs("'a b' c")).toEqual([
+      { text: 'a b', quoted: true },
+      { text: 'c', quoted: false },
+    ]);
+    // no escape processing inside single quotes: a backslash stays literal
+    expect(lexArgs("'a\\b'")[0]!.text).toBe('a\\b');
+  });
+
   it('returns an empty list for blank input', () => {
     expect(lexArgs('   ')).toEqual([]);
   });
@@ -324,6 +338,31 @@ describe('parameter family parsing', () => {
     const { unit } = parse('/particlex parameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "null" 0.5');
     if (unit?.kind === 'parameter') {
       expect(unit.paramExpr).toBeUndefined();
+    } else {
+      throw new Error('expected parameter unit');
+    }
+  });
+
+  it('accepts single-quoted expression/speedExpression arguments end-to-end', () => {
+    // Real-world MOD line: single-quoted multi-statement param expr and a
+    // single-quoted tuple-assignment speed expression (spec §1.3, v1.3.3).
+    const { unit, diags } = parse(
+      "/particleex polarparameter minecraft:end_rod ~ ~2 ~ 1 0.95 0.89 1 0 0 0 0 6.2832 " +
+        "'s1=t;s2=0;dis=2' 0.3 200 'i=0.1*sin(t/5);(vx,vy,vz)=(x*i,y*i,z*i)' 1 null",
+    );
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'parameter') {
+      expect(unit.family).toBe('polarparameter');
+      expect(unit.color).toEqual([1, 0.95, 0.89, 1]);
+      expect(unit.speed).toEqual([0, 0, 0]);
+      expect(unit.begin).toBe(0);
+      expect(unit.end).toBe(6.2832);
+      expect(unit.paramExpr).toBe('s1=t;s2=0;dis=2');
+      expect(unit.step).toBe(0.3);
+      expect(unit.age).toBe(200);
+      expect(unit.expression).toBe('i=0.1*sin(t/5);(vx,vy,vz)=(x*i,y*i,z*i)');
+      expect(unit.speedStep).toBe(1);
+      expect(unit.group).toBeUndefined(); // trailing "null" sentinel
     } else {
       throw new Error('expected parameter unit');
     }

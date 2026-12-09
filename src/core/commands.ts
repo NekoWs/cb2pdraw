@@ -129,7 +129,12 @@ export interface ArgToken {
   quoted: boolean;
 }
 
-/** Split a command argument string on whitespace, honoring "..." groups. */
+/**
+ * Split a command argument string on whitespace, honoring `"..."` and
+ * `'...'` groups. Double quotes support `\"` `\\` `\n` `\t` escapes; single
+ * quotes are literal (MOD expression arguments are conventionally wrapped in
+ * single quotes — `;` statement sequences and tuple assignments).
+ */
 export function lexArgs(src: string): ArgToken[] {
   const tokens: ArgToken[] = [];
   let i = 0;
@@ -139,11 +144,12 @@ export function lexArgs(src: string): ArgToken[] {
       i++;
       continue;
     }
-    if (ch === '"') {
+    if (ch === '"' || ch === '\'') {
+      const quote = ch;
       i++;
       let text = '';
-      while (i < src.length && src[i] !== '"') {
-        if (src[i] === '\\' && i + 1 < src.length) {
+      while (i < src.length && src[i] !== quote) {
+        if (quote === '"' && src[i] === '\\' && i + 1 < src.length) {
           const nxt = src[i + 1]!;
           text += nxt === 'n' ? '\n' : nxt === 't' ? '\t' : nxt;
           i += 2;
@@ -157,7 +163,7 @@ export function lexArgs(src: string): ArgToken[] {
       continue;
     }
     let text = '';
-    while (i < src.length && !/\s/.test(src[i]!) && src[i] !== '"') {
+    while (i < src.length && !/\s/.test(src[i]!) && src[i] !== '"' && src[i] !== '\'') {
       text += src[i];
       i++;
     }
