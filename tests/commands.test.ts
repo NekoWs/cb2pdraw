@@ -1,0 +1,359 @@
+/**
+ * Unit tests for line classification and per-family command parsing
+ * (src/core/commands.ts, spec §1–§5): tokenizer, IR fields, family
+ * normalization, sentinel/group handling and the documented parser traps.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  lexArgs,
+  parseInputLine,
+  DIAG,
+  type Diagnostic,
+  type ParsedUnit,
+} from '../src/core/index.js';
+
+// ---------------------------------------------------------------------------
+// helpers
+// ---------------------------------------------------------------------------
+
+function parse(raw: string): { unit: ParsedUnit | null; diags: Diagnostic[] } {
+  const diags: Diagnostic[] = [];
+  const unit = parseInputLine(raw, 1, diags);
+  return { unit, diags };
+}
+
+function codes(diags: Diagnostic[]): string[] {
+  return diags.map((d) => d.code);
+}
+
+/** A syntactically complete normal-family line: 16 tokens after the family. */
+const NORMAL16 = 'particleex normal flame 0 0 0 1 1 1 1 0.5 0 0 0.1 0.1 0.1 5 10';
+
+// ---------------------------------------------------------------------------
+// lexArgs
+// ---------------------------------------------------------------------------
+
+describe('lexArgs', () => {
+  it('splits unquoted tokens on whitespace', () => {
+    expect(lexArgs('a b\tc\nd')).toEqual([
+      { text: 'a', quoted: false },
+      { text: 'b', quoted: false },
+      { text: 'c', quoted: false },
+      { text: 'd', quoted: false },
+    ]);
+  });
+
+  it('keeps quoted groups as single tokens with the quoted flag', () => {
+    expect(lexArgs('x "hello world" 5')).toEqual([
+      { text: 'x', quoted: false },
+      { text: 'hello world', quoted: true },
+      { text: '5', quoted: false },
+    ]);
+  });
+
+  it('expands \\n and \\t escapes inside quotes, drops other escape backslashes', () => {
+    expect(lexArgs('"a\\nb"')[0]!.text).toBe('a\nb');
+    expect(lexArgs('"a\\tb"')[0]!.text).toBe('a\tb');
+    expect(lexArgs('"a\\qb"')[0]!.text).toBe('aqb');
+  });
+
+  it('returns an empty list for blank input', () => {
+    expect(lexArgs('   ')).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// line classification
+// ---------------------------------------------------------------------------
+
+describe('parseInputLine classification', () => {
+  it('returns null for blank and whitespace-only lines', () => {
+    expect(parse('').unit).toBeNull();
+    expect(parse('   \t ').unit).toBeNull();
+  });
+
+  it('turns #-prefixed lines into comment units verbatim', () => {
+    const { unit, diags } = parse('   #   spaced comment   ');
+    expect(unit?.kind).toBe('comment');
+    if (unit?.kind === 'comment') expect(unit.text).toBe('#   spaced comment');
+    expect(diags).toEqual([]);
+  });
+
+  it('passes /pdraw and /execute lines through verbatim with I-PASSTHROUGH', () => {
+    const a = parse('/pdraw camera look 12 10 16 0 7 0 40 0');
+    expect(a.unit?.kind).toBe('passthrough');
+    if (a.unit?.kind === 'passthrough') expect(a.unit.text).toBe('/pdraw camera look 12 10 16 0 7 0 40 0');
+    expect(codes(a.diags)).toEqual([DIAG.PASSTHROUGH]);
+
+    const b = parse('/execute as @a run say hi');
+    expect(b.unit?.kind).toBe('passthrough');
+  });
+
+  it('warns W-CONT on lines ending with a backslash but keeps parsing them', () => {
+    const { unit, diags } = parse(`${NORMAL16} \\`);
+    expect(codes(diags)).toContain(DIAG.CONT);
+    expect(unit?.kind).toBe('normal');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// unknown / unsupported roots and subcommands
+// ---------------------------------------------------------------------------
+
+describe('unknown roots and subcommands', () => {
+  it('reports unknown root commands with a hint about the supported roots', () => {
+    const { unit, diags } = parse('/particlefoo normal flame 0 0 0');
+    expect(codes(diags)).toEqual([DIAG.UNSUPPORTED_FAMILY]);
+    expect(diags[0]!.message).toContain('unknown root command');
+    expect(unit?.kind).toBe('unsupported');
+    if (unit?.kind === 'unsupported') {
+      expect(unit.hint).toContain('/particleex');
+      expect(unit.hint).toContain('/particlex');
+    }
+  });
+
+  it('reports known-unsupported families (text) with the §8 hint', () => {
+    const { unit, diags } = parse('/particleex text "Hello" 0 0 0');
+    expect(codes(diags)).toEqual([DIAG.UNSUPPORTED_FAMILY]);
+    expect(diags[0]!.message).toContain("family 'text'");
+    expect(unit?.kind).toBe('unsupported');
+    if (unit?.kind === 'unsupported') {
+      expect(unit.hint).toContain('§8');
+    }
+  });
+
+  it('reports unknown subcommands with W-UNKNOWN-ID', () => {
+    const { unit, diags } = parse('/particleex zzz flame 0 0 0');
+    expect(codes(diags)).toEqual([DIAG.UNKNOWN_ID]);
+    expect(diags[0]!.message).toBe("unknown subcommand 'zzz'");
+    expect(unit?.kind).toBe('unsupported');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// normal family
+// ---------------------------------------------------------------------------
+
+describe('normal family parsing', () => {
+  it('fills every IR field on the canonical 16-token line', () => {
+    const { unit, diags } = parse(`/${NORMAL16}`);
+    expect(diags).toEqual([]);
+    expect(unit?.kind).toBe('normal');
+    if (unit?.kind !== 'normal') throw new Error('expected normal unit');
+    expect(unit.particle).toBe('flame');
+    expect(unit.posTokens).toEqual(['0', '0', '0']);
+    expect(unit.family).toBe('normal');
+    expect(unit.color).toEqual([1, 1, 1, 1]);
+    expect(unit.speed).toEqual([0.5, 0, 0]);
+    expect(unit.range).toEqual([0.1, 0.1, 0.1]);
+    expect(unit.count).toBe(5);
+    expect(unit.age).toBe(10);
+    expect(unit.expression).toBeUndefined();
+    expect(unit.speedStep).toBe(1);
+    expect(unit.group).toBeUndefined();
+    expect(unit.text).toBe(NORMAL16);
+  });
+
+  it('accepts ~ local coordinates in the position slot', () => {
+    const { unit, diags } = parse('/particleex normal flame ~ ~ ~ 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10');
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'normal') {
+      expect(unit.posTokens).toEqual(['~', '~', '~']);
+    } else {
+      throw new Error('relative coordinates must parse in the normal family');
+    }
+  });
+
+  it('counts and age are optional and default (count=1, age=undefined)', () => {
+    const { unit } = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1');
+    if (unit?.kind === 'normal') {
+      expect(unit.count).toBe(1);
+      expect(unit.age).toBeUndefined();
+    } else {
+      throw new Error('expected normal unit');
+    }
+  });
+
+  it('a quoted token after range3 skips count/age and lands in the expression slot', () => {
+    // documented trap: count/age reads are unquoted-only, so the quoted
+    // token becomes the speedExpression and 20 becomes speedStep.
+    const { unit, diags } = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 "5" 20');
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'normal') {
+      expect(unit.count).toBe(1);
+      expect(unit.age).toBeUndefined();
+      expect(unit.expression).toBe('5');
+      expect(unit.speedStep).toBe(20);
+    } else {
+      throw new Error('expected normal unit');
+    }
+  });
+
+  it('the "null" sentinel strips the expression to undefined', () => {
+    const { unit } = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "null"');
+    if (unit?.kind === 'normal') {
+      expect(unit.expression).toBeUndefined();
+    } else {
+      throw new Error('expected normal unit');
+    }
+  });
+
+  it('degrades to W-ARGPARSE when a numeric slot gets a non-number', () => {
+    const { unit, diags } = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 abc 5');
+    expect(codes(diags)).toContain(DIAG.ARGPARSE);
+    const argparse = diags.find((d) => d.code === DIAG.ARGPARSE);
+    expect(argparse?.message).toContain('<count>');
+    expect(argparse?.message).toContain('abc');
+    expect(unit?.kind).toBe('unsupported');
+  });
+
+  it('reports leftover tokens as W-ARGTAIL', () => {
+    // complete the expression + speedStep slots, then leave two extras:
+    // 'extra1' lands on the group slot (W-GROUP), 'extra2' is the tail.
+    const { unit, diags } = parse(`/${NORMAL16} "null" 0.5 extra1 extra2`);
+    expect(codes(diags)).toContain(DIAG.ARGTAIL);
+    const tail = diags.find((d) => d.code === DIAG.ARGTAIL);
+    expect(tail?.message).toBe('ignored trailing arguments: extra2');
+    expect(unit?.kind).toBe('normal'); // trailing args are ignored, not fatal
+  });
+
+  it('reads a real group with W-GROUP and drops the "null" sentinel silently', () => {
+    const withGroup = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1" 0.5 "ring1"');
+    expect(codes(withGroup.diags)).toContain(DIAG.GROUP);
+    const g = withGroup.diags.find((d) => d.code === DIAG.GROUP);
+    expect(g?.message).toContain('ring1');
+    if (withGroup.unit?.kind === 'normal') {
+      // the name is kept on the unit for diagnostics only; codegen never
+      // emits runtime groups (DEV-D8), and the warning documents that.
+      expect(withGroup.unit.group).toBe('ring1');
+    }
+
+    const sentinel = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1" 0.5 "null"');
+    expect(codes(sentinel.diags)).not.toContain(DIAG.GROUP);
+    if (sentinel.unit?.kind === 'normal') {
+      expect(sentinel.unit.group).toBeUndefined();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// conditional family
+// ---------------------------------------------------------------------------
+
+describe('conditional family parsing', () => {
+  it('defaults the grid step to 0.1 and reads the predicate', () => {
+    const { unit, diags } = parse('/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 1 1 1 "x*x+y*y<1"');
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'conditional') {
+      expect(unit.step).toBe(0.1);
+      expect(unit.predicate).toBe('x*x+y*y<1');
+      expect(unit.range).toEqual([1, 1, 1]);
+    } else {
+      throw new Error('expected conditional unit');
+    }
+  });
+
+  it('reads an explicit grid step', () => {
+    const { unit } = parse('/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 1 1 1 "x<1" 0.25');
+    if (unit?.kind === 'conditional') {
+      expect(unit.step).toBe(0.25);
+    } else {
+      throw new Error('expected conditional unit');
+    }
+  });
+
+  it('degrades relative (~) grid ranges to W-GRel unsupported units', () => {
+    const { unit, diags } = parse('/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 0.5 ~ 1 1 "x<1"');
+    expect(codes(diags)).toEqual([DIAG.GREl]);
+    expect(diags[0]!.severity).toBe('warning');
+    expect(diags[0]!.message).toContain('relative coordinates');
+    expect(unit?.kind).toBe('unsupported');
+    if (unit?.kind === 'unsupported') {
+      expect(unit.code).toBe(DIAG.GREl);
+      // buildUnit restamps every unsupported unit's text with the original
+      // body so the skip comment can quote it (commands.ts buildUnit).
+      expect(unit.text).toBe('particleex conditional flame 0 0 0 1 1 1 1 0 0 0 0.5 ~ 1 1 "x<1"');
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// parameter family (hyphenated /particlex variants)
+// ---------------------------------------------------------------------------
+
+describe('parameter family parsing', () => {
+  it('normalizes hyphenated subcommands into one family and flags tick/cpt', () => {
+    const { unit, diags } = parse(
+      '/particlex rgbatick-polar-parameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "x=cos(t)" 0.5 5 10 "vy=1"',
+    );
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'parameter') {
+      expect(unit.family).toBe('rgbatickpolarparameter');
+      expect(unit.begin).toBe(0);
+      expect(unit.end).toBe(6.28);
+      expect(unit.step).toBe(0.5);
+      expect(unit.paramExpr).toBe('x=cos(t)');
+      expect(unit.tick).toBe(true);
+      expect(unit.cpt).toBe(5);
+      expect(unit.expression).toBe('vy=1'); // speedExpression slot
+      expect(unit.age).toBe(10);
+    } else {
+      throw new Error('expected parameter unit');
+    }
+  });
+
+  it('maps the subcommand text onto family flags (tick, polar, rgba)', () => {
+    const plain = parse('/particlex parameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "x=0" 0.5');
+    if (plain.unit?.kind === 'parameter') {
+      expect(plain.unit.family).toBe('parameter');
+      expect(plain.unit.tick).toBe(false);
+      expect(plain.unit.cpt).toBe(10); // default
+    } else {
+      throw new Error('expected parameter unit');
+    }
+
+    const rgba = parse('/particlex rgba-parameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "x=0" 0.5');
+    if (rgba.unit?.kind === 'parameter') {
+      expect(rgba.unit.family).toBe('rgbaparameter');
+    } else {
+      throw new Error('expected parameter unit');
+    }
+  });
+
+  it('treats the "null" sentinel paramExpr as undefined', () => {
+    const { unit } = parse('/particlex parameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "null" 0.5');
+    if (unit?.kind === 'parameter') {
+      expect(unit.paramExpr).toBeUndefined();
+    } else {
+      throw new Error('expected parameter unit');
+    }
+  });
+
+  it('TRAP: a 4-number block after pos3 is greedily consumed as color4', () => {
+    // "1 2 3 4" looks like speed/color ambiguity; color4 wins, so begin/end
+    // stay aligned and the unit parses cleanly.
+    const { unit, diags } = parse('/particlex parameter flame 0 0 0 1 2 3 4 0 6.28 "x=0" 0.5');
+    expect(diags).toEqual([]);
+    if (unit?.kind === 'parameter') {
+      expect(unit.color).toEqual([1, 2, 3, 4]);
+      expect(unit.speed).toBeUndefined();
+      expect(unit.begin).toBe(0);
+      expect(unit.end).toBe(6.28);
+      expect(unit.paramExpr).toBe('x=0');
+    } else {
+      throw new Error('expected parameter unit');
+    }
+  });
+
+  it('TRAP: speed-only parameter lines without color4 shift begin/end and degrade', () => {
+    // Greedy color4 eats "0.5 0.1 0.1 10", speed3 then fails on the quoted
+    // token and backtracks, so begin=20 and end receives the quoted "x=1",
+    // which is not a number → W-ARGPARSE "argument <end> 'x=1' is not a number".
+    const { unit, diags } = parse('/particlex parameter flame 0 0 0 0.5 0.1 0.1 10 20 "x=1" 0.5');
+    expect(codes(diags)).toContain(DIAG.ARGPARSE);
+    const argparse = diags.find((d) => d.code === DIAG.ARGPARSE);
+    expect(argparse?.message).toContain('<end>');
+    expect(argparse?.message).toContain('x=1');
+    expect(unit?.kind).toBe('unsupported');
+  });
+});

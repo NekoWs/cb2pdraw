@@ -1,0 +1,39 @@
+{
+  "name": "cb2pdraw",
+  "version": "0.1.0",
+  "description": "Transpiler from legacy particle MOD command blocks (/particleex, /particlex) to ParticleDrawing /pdraw command blocks",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "cb2pdraw": "dist/cli/index.js"
+  },
+  "main": "./dist/core/index.js",
+  "exports": {
+    ".": "./dist/core/index.js",
+    "./core": "./dist/core/index.js"
+  },
+  "files": [
+    "dist",
+    "docs",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "npm run build:core && npm run build:web",
+    "build:core": "tsc -p tsconfig.json",
+    "build:web": "vite build",
+    "dev:web": "vite",
+    "typecheck:web": "tsc -p tsconfig.web.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "cb2pdraw": "node dist/cli/index.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.0",
+    "vite": "^7.3.8",
+    "vitest": "^3.1.0"
+  }
+}

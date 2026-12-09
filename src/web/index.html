@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>cb2pdraw — MOD command → /pdraw compiler workbench</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <h1>cb2pdraw</h1>
+      <p class="subtitle">Legacy MOD particle command → ParticleDrawing <code>/pdraw</code> transpiler</p>
+    </div>
+    <nav class="toolbar" aria-label="Compiler controls">
+      <div class="field">
+        <label for="mode-select">Mode</label>
+        <select id="mode-select">
+          <option value="faithful" selected>faithful</option>
+          <option value="optimized">optimized</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="seed-input">Seed</label>
+        <input id="seed-input" type="number" value="20240613" step="1" />
+      </div>
+      <div class="field field-format" role="group" aria-label="Output format">
+        <span class="field-label">Format</span>
+        <div class="segmented" id="format-toggle">
+          <button type="button" data-format="A" class="active" title="Multi-line with `\` continuations and `#` header">A · multi-line</button>
+          <button type="button" data-format="B" title="Single-line commands, comments stripped">B · single-line</button>
+        </div>
+      </div>
+      <div class="field field-presets">
+        <span class="field-label">Presets</span>
+        <div class="preset-row" id="preset-row"></div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="workspace">
+    <section class="panel input-panel" aria-label="Input">
+      <div class="panel-head">
+        <h2>Input <span class="panel-sub">MOD command lines</span></h2>
+        <div class="panel-actions">
+          <button type="button" id="import-btn" class="btn" title="Import a .mcfunction / .txt file">Import…</button>
+          <button type="button" id="clear-btn" class="btn" title="Clear the input">Clear</button>
+        </div>
+      </div>
+      <div class="editor-shell" id="editor-shell">
+        <div class="gutter" id="gutter" aria-hidden="true"></div>
+        <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off"
+          placeholder="Drop a .mcfunction file here, or type MOD commands, one per line…&#10;/particleex normal flame 0 5 0 1 1 1 1 0 0 0 0.2 0.2 0.2 30 40"></textarea>
+        <div class="drop-veil" id="drop-veil" hidden>Release to import file</div>
+      </div>
+      <div class="panel-foot">
+        <span id="line-counter">0 lines</span>
+        <span id="command-counter">0 commands</span>
+      </div>
+      <input type="file" id="file-input" accept=".mcfunction,.txt,text/plain" hidden />
+    </section>
+
+    <section class="panel output-panel" aria-label="Output">
+      <div class="panel-head">
+        <h2>Output <span class="panel-sub">/pdraw mcfunction</span></h2>
+        <div class="panel-actions">
+          <button type="button" id="copy-btn" class="btn btn-accent">Copy result</button>
+          <button type="button" id="viewer-btn" class="btn">Copy &amp; open ParticleViewer ↗</button>
+          <button type="button" id="download-btn" class="btn">Download .mcfunction</button>
+        </div>
+      </div>
+      <div class="output-scroll" id="output-scroll">
+        <pre id="output" tabindex="0" aria-label="Transpiled output"></pre>
+      </div>
+    </section>
+  </main>
+
+  <section class="drawer" id="drawer" aria-label="Diagnostics">
+    <div class="badges" id="badges">
+      <span class="badge" id="badge-commands">0 commands</span>
+      <span class="badge badge-error" id="badge-errors">0 errors</span>
+      <span class="badge badge-warning" id="badge-warnings">0 warnings</span>
+      <span class="badge badge-pass" id="badge-pass">PASS</span>
+    </div>
+    <ul class="diag-list" id="diag-list"></ul>
+  </section>
+
+  <script type="module" src="/main.ts"></script>
+</body>
+</html>

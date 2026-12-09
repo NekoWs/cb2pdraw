@@ -1,0 +1,642 @@
+/**
+ * Line splitting, command lexing and per-family brigadier-chain parsing
+ * (spec §1). Both ACB (`/particleex`) and ExParticle (`/particlex`,
+ * hyphenated subcommands) normalize into one IR.
+ *
+ * Pure TypeScript, no I/O. Parse failures never throw out of this module:
+ * they degrade into `UnsupportedUnit`s with W-ARGPARSE diagnostics.
+ */
+
+import { DIAG, type Diagnostic } from './diagnostics.js';
+
+// ---------------------------------------------------------------------------
+// IR types (spec §4)
+// ---------------------------------------------------------------------------
+
+export type Family =
+  | 'normal'
+  | 'conditional'
+  | 'parameter'
+  | 'polarparameter'
+  | 'tickparameter'
+  | 'tickpolarparameter'
+  | 'rgbaparameter'
+  | 'rgbapolarparameter'
+  | 'rgbatickparameter'
+  | 'rgbatickpolarparameter';
+
+export const SUPPORTED_FAMILIES: ReadonlySet<string> = new Set<Family>([
+  'normal', 'conditional',
+  'parameter', 'polarparameter', 'tickparameter', 'tickpolarparameter',
+  'rgbaparameter', 'rgbapolarparameter', 'rgbatickparameter', 'rgbatickpolarparameter',
+]);
+
+/** Families that exist in the MOD but are intentionally unsupported. */
+export const KNOWN_UNSUPPORTED_FAMILIES: ReadonlySet<string> = new Set([
+  'image', 'imagematrix', 'video', 'videomatrix', 'text',
+  'custom', 'custommatrix', 'customblock',
+  'globalvariable', 'userfunction', 'functions', 'functionlist',
+  'groupclear', 'groupremove', 'groupchange',
+  'clearparticle', 'clearcache', 'cleargroup',
+]);
+
+export interface SpawnCommon {
+  particle: string;
+  /** Raw position tokens (may include `~` / `^` local coords), verbatim. */
+  posTokens: [string, string, string];
+  family: Family;
+  /** Optional header color4 [r,g,b,a]. */
+  color?: [number, number, number, number];
+  /** Optional constant velocity3 (seed velocity when no speed expression). */
+  speed?: [number, number, number];
+  /** Parameter-region range (half extents for conditional, gaussian std for normal). */
+  range?: [number, number, number];
+  /** Sample count for normal (default 1). */
+  count?: number;
+  /** Particle age in ticks; -1 = immortal, 0 = vanilla default. */
+  age?: number;
+  /** Position/motion expression source text, undefined when "null" sentinel. */
+  expression?: string;
+  /** Motion time-step when a speed expression runs (default 1.0). */
+  speedStep?: number;
+  /** Particle group name; always dropped with W-GROUP (DEV-D8). */
+  group?: string;
+  /** Original command body (without leading '/'), kept for skip/degrade comments. */
+  text?: string;
+}
+
+export interface NormalUnit extends SpawnCommon {
+  kind: 'normal';
+  range: [number, number, number];
+  count: number;
+}
+
+export interface ConditionalUnit extends SpawnCommon {
+  kind: 'conditional';
+  range: [number, number, number];
+  /** Grid step (default 0.1). */
+  step: number;
+  /** Predicate expression source text (required). */
+  predicate: string;
+}
+
+export interface ParameterUnit extends SpawnCommon {
+  kind: 'parameter';
+  begin: number;
+  end: number;
+  step: number;
+  /** Positional sample expression (the `<expression>` argument) source text;
+   *  undefined when the "null" sentinel was given. Distinct from `expression`
+   *  (the speedExpression). Parsed on the static codegen path (spec §7.2). */
+  paramExpr?: string;
+  /** True for the tick* (stream) variants: emit stream rate=cpt max=N. */
+  tick: boolean;
+  /** In-stream emit rate for tick variants (default 10). */
+  cpt: number;
+}
+
+export type Unit = NormalUnit | ConditionalUnit | ParameterUnit;
+
+export interface CommentUnit {
+  kind: 'comment';
+  text: string;
+}
+
+export interface PassthroughUnit {
+  kind: 'passthrough';
+  text: string;
+}
+
+export interface UnsupportedUnit {
+  kind: 'unsupported';
+  /** Original raw command text (without leading '/'). */
+  text: string;
+  reason: string;
+  code: string;
+  severity: 'warning' | 'info';
+  /** Optional closest-manual-/pdraw hint. */
+  hint?: string;
+}
+
+export type ParsedUnit = Unit | CommentUnit | PassthroughUnit | UnsupportedUnit;
+
+// ---------------------------------------------------------------------------
+// Tokenizer
+// ---------------------------------------------------------------------------
+
+export interface ArgToken {
+  text: string;
+  quoted: boolean;
+}
+
+/** Split a command argument string on whitespace, honoring "..." groups. */
+export function lexArgs(src: string): ArgToken[] {
+  const tokens: ArgToken[] = [];
+  let i = 0;
+  while (i < src.length) {
+    const ch = src[i]!;
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      let text = '';
+      while (i < src.length && src[i] !== '"') {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          const nxt = src[i + 1]!;
+          text += nxt === 'n' ? '\n' : nxt === 't' ? '\t' : nxt;
+          i += 2;
+        } else {
+          text += src[i];
+          i++;
+        }
+      }
+      if (i < src.length) i++; // closing quote
+      tokens.push({ text, quoted: true });
+      continue;
+    }
+    let text = '';
+    while (i < src.length && !/\s/.test(src[i]!) && src[i] !== '"') {
+      text += src[i];
+      i++;
+    }
+    tokens.push({ text, quoted: false });
+  }
+  return tokens;
+}
+
+// ---------------------------------------------------------------------------
+// Line classification
+// ---------------------------------------------------------------------------
+
+const ROOT_RE = /^\/?\s*(particleex|particlex)(?=\s|$)/i;
+const PDRAW_RE = /^\/?\s*(?:pdraw|execute)(?:\s|$)/;
+
+/**
+ * Classify one input line. Never throws; unknown garbage returns a
+ * comment-style unsupported unit so output remains valid.
+ */
+export function parseInputLine(raw: string, lineNo: number, diags: Diagnostic[]): ParsedUnit | null {
+  const trimmed = raw.trim();
+  if (trimmed === '') return null;
+  if (trimmed.startsWith('#')) {
+    return { kind: 'comment', text: trimmed };
+  }
+  // `\` continuation lines are not part of the MOD grammar we support.
+  if (trimmed.endsWith('\\')) {
+    diags.push({ line: lineNo, code: DIAG.CONT, severity: 'warning', message: 'line ends with "\\" continuation; handled as a whole line (continuations are not supported)' });
+  }
+  if (PDRAW_RE.test(trimmed)) {
+    diags.push({ line: lineNo, code: DIAG.PASSTHROUGH, severity: 'info', message: 'pdraw/execute line passed through verbatim' });
+    return { kind: 'passthrough', text: trimmed }; // verbatim, no re-prefixing (spec §5)
+  }
+  return parseCommand(trimmed, lineNo, diags);
+}
+
+// ---------------------------------------------------------------------------
+// Command parsing
+// ---------------------------------------------------------------------------
+
+function stripRoot(s: string): string {
+  return s.replace(/^\/\s*/, '');
+}
+
+class ArgCursor {
+  readonly toks: ArgToken[];
+  idx = 0;
+  constructor(toks: ArgToken[]) {
+    this.toks = toks;
+  }
+  peek(): ArgToken | undefined {
+    return this.toks[this.idx];
+  }
+  next(): ArgToken | undefined {
+    return this.toks[this.idx++];
+  }
+  rest(): ArgToken[] {
+    return this.toks.slice(this.idx);
+  }
+  done(): boolean {
+    return this.idx >= this.toks.length;
+  }
+}
+
+interface Ctx {
+  line: number;
+  diags: Diagnostic[];
+}
+
+function argErr(ctx: Ctx, msg: string): UnsupportedUnit {
+  return {
+    kind: 'unsupported',
+    text: '',
+    reason: msg,
+    code: DIAG.ARGPARSE,
+    severity: 'warning',
+  };
+}
+
+function readNumber(cur: ArgCursor, name: string, ctx: Ctx): number | UnsupportedUnit {
+  const tok = cur.next();
+  if (!tok) return argErr(ctx, `missing argument <${name}>`);
+  const v = Number(tok.text);
+  if (!Number.isFinite(v)) return argErr(ctx, `argument <${name}> '${tok.text}' is not a number`);
+  return v;
+}
+
+function readVec3(cur: ArgCursor, name: string, ctx: Ctx): [number, number, number] | UnsupportedUnit {
+  const parts: number[] = [];
+  for (let i = 0; i < 3; i++) {
+    const tok = cur.next();
+    if (!tok) return argErr(ctx, `missing component ${i + 1} of <${name}>`);
+    const v = Number(tok.text);
+    if (!Number.isFinite(v)) return argErr(ctx, `component ${i + 1} of <${name}> '${tok.text}' is not a number`);
+    parts.push(v);
+  }
+  return parts as [number, number, number];
+}
+
+function readColor4(cur: ArgCursor, ctx: Ctx): [number, number, number, number] | UnsupportedUnit {
+  const parts: number[] = [];
+  for (let i = 0; i < 4; i++) {
+    const tok = cur.next();
+    if (!tok) return argErr(ctx, `missing component ${i + 1} of <color4>`);
+    const v = Number(tok.text);
+    if (!Number.isFinite(v)) return argErr(ctx, `component ${i + 1} of <color4> '${tok.text}' is not a number`);
+    parts.push(v);
+  }
+  return parts as [number, number, number, number];
+}
+
+/** Valid mcfunction coordinate token: `5`, `-2.5`, `.5`, `~0`, `~-1.5`, `^2`,
+ *  scientific notation, optional sign after `~`/`^`. Quoted tokens never match. */
+const COORD_NUM = '(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
+const COORD_RE = new RegExp(`^(?:[~^][+-]?(?:${COORD_NUM})?|[+-]?(?:${COORD_NUM}))$`);
+
+function readPos3(cur: ArgCursor, ctx: Ctx): [string, string, string] | UnsupportedUnit {
+  const parts: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const tok = cur.next();
+    if (!tok) return argErr(ctx, `missing component ${i + 1} of <pos3>`);
+    if (!COORD_RE.test(tok.text)) {
+      return argErr(ctx, `component ${i + 1} of <pos3> ('${tok.text}') is not a valid coordinate`);
+    }
+    parts.push(tok.text);
+  }
+  return parts as [string, string, string];
+}
+
+/** Treat top-level commas inside an unquoted token as separators? No: MOD
+ *  expressions are single tokens; commas inside are part of the expression. */
+function readString(cur: ArgCursor, name: string, ctx: Ctx): string | UnsupportedUnit {
+  const tok = cur.next();
+  if (!tok) return argErr(ctx, `missing argument <${name}>`);
+  return tok.text;
+}
+
+const NULL_SENTINEL = 'null';
+
+function stripSentinel(s: string): string | undefined {
+  return s === NULL_SENTINEL ? undefined : s;
+}
+
+/** Read the optional trailing group argument. The "null" sentinel is dropped
+ *  silently; a real group name triggers W-GROUP (spec §8, DEV-D8) and is kept
+ *  on the unit for diagnostics only — codegen never emits runtime groups. */
+function readGroupOpt(cur: ArgCursor, ctx: Ctx): string | undefined | UnsupportedUnit {
+  if (cur.done()) return undefined;
+  const g = readString(cur, 'group', ctx);
+  if (typeof g !== 'string') return g;
+  const s = stripSentinel(g);
+  if (s !== undefined) {
+    ctx.diags.push({
+      line: ctx.line,
+      code: DIAG.GROUP,
+      severity: 'warning',
+      message: `group argument '${s}' has no /pdraw equivalent; ignored (DEV-D8)`,
+    });
+  }
+  return s;
+}
+
+function parseCommand(raw: string, lineNo: number, diags: Diagnostic[]): ParsedUnit {
+  const ctx: Ctx = { line: lineNo, diags };
+  const body = stripRoot(raw);
+  const m = /^([A-Za-z][A-Za-z0-9_-]*)\s+([\s\S]*)$/.exec(body);
+  if (!m) {
+    diags.push({ line: lineNo, code: DIAG.ARGPARSE, severity: 'warning', message: 'unrecognized command shape' });
+    return { kind: 'unsupported', text: body, reason: 'unrecognized command shape', code: DIAG.ARGPARSE, severity: 'warning' };
+  }
+  const root = m[1]!.toLowerCase();
+  if (root !== 'particleex' && root !== 'particlex') {
+    diags.push({ line: lineNo, code: DIAG.UNSUPPORTED_FAMILY, severity: 'warning', message: `unknown root command '${root}'` });
+    return { kind: 'unsupported', text: body, reason: `unknown root command '${root}'`, code: DIAG.UNSUPPORTED_FAMILY, severity: 'warning', hint: 'only /particleex and /particlex are translated' };
+  }
+  const fm = /^([A-Za-z][A-Za-z0-9_-]*)\s*([\s\S]*)$/.exec(m[2]!);
+  if (!fm) {
+    diags.push({ line: lineNo, code: DIAG.ARGPARSE, severity: 'warning', message: 'missing subcommand' });
+    return { kind: 'unsupported', text: body, reason: 'missing subcommand', code: DIAG.ARGPARSE, severity: 'warning' };
+  }
+  const familyRaw = fm[1]!;
+  const family = familyRaw.replace(/-/g, '').toLowerCase();
+  const rest = fm[2]!;
+  const cur = new ArgCursor(lexArgs(rest));
+
+  if (SUPPORTED_FAMILIES.has(family)) {
+    return buildUnit(family, cur, ctx, body, lineNo, diags);
+  }
+  if (KNOWN_UNSUPPORTED_FAMILIES.has(family)) {
+    diags.push({
+      line: lineNo,
+      code: DIAG.UNSUPPORTED_FAMILY,
+      severity: 'warning',
+      message: `family '${familyRaw}' has no /pdraw equivalent yet; kept as comment`,
+    });
+    return {
+      kind: 'unsupported',
+      text: body,
+      reason: `unsupported family '${familyRaw}'`,
+      code: DIAG.UNSUPPORTED_FAMILY,
+      severity: 'warning',
+      hint: 'see docs/pdraw-target-spec.md §8 for the manual /pdraw mapping',
+    };
+  }
+  diags.push({ line: lineNo, code: DIAG.UNKNOWN_ID, severity: 'warning', message: `unknown subcommand '${familyRaw}'` });
+  return { kind: 'unsupported', text: body, reason: `unknown subcommand '${familyRaw}'`, code: DIAG.UNKNOWN_ID, severity: 'warning' };
+}
+
+function tailDiagnostics(cur: ArgCursor, ctx: Ctx, body: string): Diagnostic | null {
+  const leftover = cur.rest();
+  if (leftover.length > 0) {
+    return {
+      line: ctx.line,
+      code: DIAG.ARGTAIL,
+      severity: 'warning',
+      message: `ignored trailing arguments: ${leftover.map((t) => t.text).join(' ') || `(${leftover.length} token(s))`}`,
+    };
+  }
+  return null;
+}
+
+function buildUnit(
+  family: string,
+  cur: ArgCursor,
+  ctx: Ctx,
+  body: string,
+  lineNo: number,
+  diags: Diagnostic[],
+): ParsedUnit {
+  let unit: ParsedUnit;
+  switch (family) {
+    case 'normal':
+      unit = parseNormal(cur, ctx);
+      break;
+    case 'conditional':
+      unit = parseConditional(cur, ctx);
+      break;
+    default:
+      unit = parseParameterFamily(family, cur, ctx);
+      break;
+  }
+  if (unit.kind === 'unsupported') {
+    unit.text = body;
+    diags.push({ line: lineNo, code: unit.code, severity: unit.severity, message: unit.reason });
+    return unit;
+  }
+  unit.text = body; // parsed units keep the original body for skip/degrade comments
+  const tail = tailDiagnostics(cur, ctx, body);
+  if (tail) diags.push(tail);
+  return unit;
+}
+
+function parseNormal(cur: ArgCursor, ctx: Ctx): ParsedUnit {
+  const particleTok = cur.next();
+  if (!particleTok) return argErr(ctx, 'missing <particle>');
+  const pos = readPos3(cur, ctx);
+  if (!Array.isArray(pos)) return pos;
+  const color = readColor4(cur, ctx);
+  if (!Array.isArray(color)) return color;
+  const speed = readVec3(cur, 'speed', ctx);
+  if (!Array.isArray(speed)) return speed;
+  const range = readVec3(cur, 'range', ctx);
+  if (!Array.isArray(range)) return range;
+  let count = 1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const c = readNumber(cur, 'count', ctx);
+    if (typeof c !== 'number') return c;
+    count = c;
+  }
+  let age: number | undefined;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const a = readNumber(cur, 'age', ctx);
+    if (typeof a !== 'number') return a;
+    age = a;
+  }
+  let expression: string | undefined;
+  if (!cur.done()) {
+    const e = readString(cur, 'speedExpression', ctx);
+    if (typeof e !== 'string') return e;
+    expression = stripSentinel(e);
+  }
+  let speedStep = 1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const s = readNumber(cur, 'speedStep', ctx);
+    if (typeof s !== 'number') return s;
+    speedStep = s;
+  }
+  const group = readGroupOpt(cur, ctx);
+  if (group !== undefined && typeof group !== 'string') return group;
+  return {
+    kind: 'normal',
+    family: 'normal',
+    particle: particleTok.text,
+    posTokens: pos as [string, string, string],
+    color: color as [number, number, number, number],
+    speed: speed as [number, number, number],
+    range: range as [number, number, number],
+    count,
+    age,
+    expression,
+    speedStep,
+    group,
+  };
+}
+
+function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
+  const particleTok = cur.next();
+  if (!particleTok) return argErr(ctx, 'missing <particle>');
+  const pos = readPos3(cur, ctx);
+  if (!Array.isArray(pos)) return pos;
+  const color = readColor4(cur, ctx);
+  if (!Array.isArray(color)) return color;
+  const speed = readVec3(cur, 'speed', ctx);
+  if (!Array.isArray(speed)) return speed;
+  // Grid range tokens: `~`/`^` degrade with W-GRel (spec §7.3) instead of
+  // failing numeric parsing; plain numbers behave exactly like readVec3.
+  const rangeToks: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    const tok = cur.next();
+    if (!tok) return argErr(ctx, `missing component ${i + 1} of <range3>`);
+    if (!COORD_RE.test(tok.text)) {
+      return argErr(ctx, `component ${i + 1} of <range3> ('${tok.text}') is not a valid coordinate`);
+    }
+    rangeToks.push(tok.text);
+  }
+  if (rangeToks.some((t) => t.startsWith('~') || t.startsWith('^'))) {
+    return {
+      kind: 'unsupported',
+      text: '',
+      reason: 'relative coordinates (~ or ^) in the conditional grid range cannot be enumerated',
+      code: DIAG.GREl,
+      severity: 'warning',
+    };
+  }
+  const range = rangeToks.map((t) => Number(t)) as [number, number, number];
+  const predicateTok = cur.next();
+  if (!predicateTok) return argErr(ctx, 'missing <expression>');
+  let step = 0.1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const s = readNumber(cur, 'step', ctx);
+    if (typeof s !== 'number') return s;
+    step = s;
+  }
+  let age: number | undefined;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const a = readNumber(cur, 'age', ctx);
+    if (typeof a !== 'number') return a;
+    age = a;
+  }
+  let expression: string | undefined;
+  if (!cur.done()) {
+    const e = readString(cur, 'speedExpression', ctx);
+    if (typeof e !== 'string') return e;
+    expression = stripSentinel(e);
+  }
+  let speedStep = 1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const s = readNumber(cur, 'speedStep', ctx);
+    if (typeof s !== 'number') return s;
+    speedStep = s;
+  }
+  const group = readGroupOpt(cur, ctx);
+  if (group !== undefined && typeof group !== 'string') return group;
+  return {
+    kind: 'conditional',
+    family: 'conditional',
+    particle: particleTok.text,
+    posTokens: pos as [string, string, string],
+    color: color as [number, number, number, number],
+    speed: speed as [number, number, number],
+    range,
+    step,
+    predicate: predicateTok.text,
+    age,
+    expression,
+    speedStep,
+    group,
+  };
+}
+
+/** Try to consume a greedy optional numeric block of exactly `n` unquoted
+ *  tokens that all parse as finite numbers. */
+function tryReadVecN(cur: ArgCursor, n: number): number[] | null {
+  const save = cur.idx;
+  const parts: number[] = [];
+  for (let i = 0; i < n; i++) {
+    const tok = cur.peek();
+    if (!tok || tok.quoted) {
+      cur.idx = save;
+      return null;
+    }
+    const v = Number(tok.text);
+    if (!Number.isFinite(v)) {
+      cur.idx = save;
+      return null;
+    }
+    parts.push(v);
+    cur.idx++;
+  }
+  return parts as number[] & { length: number };
+}
+
+function parseParameterFamily(familyRaw: string, cur: ArgCursor, ctx: Ctx): ParsedUnit {
+  const family = familyRaw.replace(/-/g, '').toLowerCase();
+  // `rgbatick*` contains but does not start with `tick`, so membership tests
+  // (not prefix tests) classify the family correctly (spec §7.2).
+  const rgba = family.startsWith('rgba');
+  const tick = family.includes('tick');
+  const polar = family.includes('polar');
+
+  const particleTok = cur.next();
+  if (!particleTok) return argErr(ctx, 'missing <particle>');
+  const pos = readPos3(cur, ctx);
+  if (!Array.isArray(pos)) return pos;
+
+  // Optional greedy [color4] then [speed3] ( Brigadier optional-argument
+  // order; quoted tokens never match numeric optionals ).
+  let color: [number, number, number, number] | undefined;
+  const c4 = tryReadVecN(cur, 4);
+  if (c4) color = c4 as [number, number, number, number];
+  let speed: [number, number, number] | undefined;
+  const s3 = tryReadVecN(cur, 3);
+  if (s3) speed = s3 as [number, number, number];
+
+  const begin = readNumber(cur, 'begin', ctx);
+  if (typeof begin !== 'number') return begin;
+  const end = readNumber(cur, 'end', ctx);
+  if (typeof end !== 'number') return end;
+  const exprTok = cur.next();
+  if (!exprTok) return argErr(ctx, 'missing <expression>');
+  const paramExpr = stripSentinel(exprTok.text);
+  let step = 0.1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const s = readNumber(cur, 'step', ctx);
+    if (typeof s !== 'number') return s;
+    step = s;
+  }
+  let cpt = 10;
+  if (tick && !cur.done() && !cur.peek()!.quoted) {
+    const c = readNumber(cur, 'cpt', ctx);
+    if (typeof c !== 'number') return c;
+    cpt = c;
+  }
+  let age: number | undefined;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const a = readNumber(cur, 'age', ctx);
+    if (typeof a !== 'number') return a;
+    age = a;
+  }
+  let expression: string | undefined;
+  if (!cur.done()) {
+    const e = readString(cur, 'speedExpression', ctx);
+    if (typeof e !== 'string') return e;
+    expression = stripSentinel(e);
+  }
+  let speedStep = 1;
+  if (!cur.done() && !cur.peek()!.quoted) {
+    const s = readNumber(cur, 'speedStep', ctx);
+    if (typeof s !== 'number') return s;
+    speedStep = s;
+  }
+  const group = readGroupOpt(cur, ctx);
+  if (group !== undefined && typeof group !== 'string') return group;
+  return {
+    kind: 'parameter',
+    family: family as Family,
+    particle: particleTok.text,
+    posTokens: pos as [string, string, string],
+    color,
+    speed,
+    begin: begin as number,
+    end: end as number,
+    step,
+    tick,
+    cpt,
+    age,
+    expression,
+    paramExpr,
+    speedStep,
+    group,
+  };
+}
