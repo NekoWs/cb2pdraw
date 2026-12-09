@@ -60,7 +60,7 @@ export const PRESETS: Preset[] = [
   {
     id: 'tick-gravity',
     label: 'Tick 参数 · 重力抛体',
-    hint: 'speedExpression "vy=-9.8*t+1" 动态速度链（cb_mt 推进 + move 读 cb_v*）',
+    hint: 'speedExpression "vy=-9.8*t+1" 动态速度链（cb_mt 推进,块版 tick 状态差分积分、frame 绝对位置回写)',
     source:
       '/particleex tickparameter flame 0 5 0 1 1 1 1 0 0 0 0 6.283185307179586 "x=cos(t);z=sin(t)" 0.5 5 40 "vy=-9.8*t+1"',
   },

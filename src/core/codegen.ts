@@ -550,15 +550,20 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
   const reads = new Map<string, string>([
     // Iron law A: motion `t` → cb_mt (never cb_t).
     ['t', 'cb_mt'],
-    // §6.2 dynamic read bindings (center = spawn point).
-    ['x', '(pos.x - initial.pos.x)'],
-    ['y', '(pos.y - initial.pos.y)'],
-    ['z', '(pos.z - initial.pos.z)'],
+    // §6.2 dynamic read bindings (v1.3.4 motion model): x/y/z are
+    // command-origin-local coordinates — the same frame as form B grid
+    // offsets and the pd `doc/emitter-block.md` frame example. The old
+    // `(pos - initial.pos)` binding is identically 0 at spawn (Kotlin grabs
+    // `initialPosition` AFTER the init writes, RecipeRuntime L530), which
+    // killed the velocity chain — filmstrip-verified.
+    ['x', 'pos.x'],
+    ['y', 'pos.y'],
+    ['z', 'pos.z'],
     // Canonical distance: sqrt(pow(...)+pow(...)+pow(...)) — `length(vec)` is
     // web-only and fails the Kotlin engine (spec §6.2, §11-D12).
-    ['dis', 'sqrt(pow((pos.x - initial.pos.x), 2) + pow((pos.y - initial.pos.y), 2) + pow((pos.z - initial.pos.z), 2))'],
-    ['s1', 'atan2((pos.z - initial.pos.z), (pos.x - initial.pos.x))'],
-    ['s2', 'atan2((pos.y - initial.pos.y), sqrt(pow((pos.x - initial.pos.x), 2) + pow((pos.z - initial.pos.z), 2)))'],
+    ['dis', 'sqrt(pow(pos.x, 2) + pow(pos.y, 2) + pow(pos.z, 2))'],
+    ['s1', 'atan2(pos.z, pos.x)'],
+    ['s2', 'atan2(pos.y, sqrt(pow(pos.x, 2) + pow(pos.z, 2)))'],
     ['dx', '0'],
     ['dy', '0'],
     ['dz', '0'],
@@ -572,6 +577,13 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     ['cg', initColorReads[1]],
     ['cb', initColorReads[2]],
     ['alpha', initColorReads[3]],
+    // vx/vy/vz read the current velocity store — cb_v* state variables
+    // (pre-update value, parallel assignment). Block emitters have NO
+    // velocity write channel at all: tick may only write state variables
+    // and frame only pos/color/scale (ParticleViewer `emitter-block.ts`
+    // L21/L71/L74; Kotlin `RecipeExpressions.kt` L123) — the validator
+    // rejects `velocity.x` writes (filmstrip-verified, spec §6.2/§11-D11).
+    // Form B keeps the same cb_v* store (§7.3).
     ['vx', 'cb_vx'],
     ['vy', 'cb_vy'],
     ['vz', 'cb_vz'],
@@ -668,60 +680,81 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     );
   }
 
-  // state: velocity seeds, then `cb_mt = 0` LAST (spec §7.1/§7.4).
-  // §7.1 L319-321: speedExpression present → all three seeds 0 (MOD
-  // customMove semantics: unwritten axes are nanToZero=0 and stay 0);
-  // absent → seeds = speed3 with ALL three components (zeros included), so
-  // every cb_v* the frame references is declared — ParticleViewer validates
-  // formula identifiers and rejects undeclared names (§10.3).
+  // state (v1.3.4 revised): block emitters have no engine velocity
+  // registers to write — motion runs entirely on STATE: cb_v* velocity
+  // store + cb_d* position-delta accumulators (tick integrates per tick,
+  // frame mirrors the absolute pos per render; pd `doc/emitter-block.md`
+  // orbit example). tick/frame write targets must be pre-declared here or
+  // the validator fails with issue.output.
+  const stateGate = hasProgram || hasSpeed;
+  const motionGate = writesV.size > 0 || (!hasProgram && hasSpeed);
   const stateLines: string[] = [];
-  if (hasProgram || hasSpeed) {
-    for (const [a, axis] of ['vx', 'vy', 'vz'].entries()) {
-      const seed = hasProgram ? 0 : (speed[a] ?? 0);
-      stateLines.push(`cb_${axis} = ${Number.isFinite(seed) ? fmt(seed) : '0'}`);
-    }
+  if (stateGate) {
+    // Velocity-store seeds: E may read vx/vy/vz before writing them;
+    // unwritten = MOD field default 0, so the seed is exact.
+    if (hasProgram) stateLines.push('cb_vx = 0', 'cb_vy = 0', 'cb_vz = 0');
+    // Delta accumulators: cb_d = 0 at spawn → frame pos = initial, no flash.
+    if (motionGate) stateLines.push('cb_dx = 0', 'cb_dy = 0', 'cb_dz = 0');
     // User-local seeds (spec §6.3 v1.3): declare every cb_var written in tick
     // so first-tick reads resolve inside the state scope (unwritten = MOD
     // field default 0, so the seed is exact).
     for (const name of userNames.values()) stateLines.push(`${name} = 0`);
-    stateLines.push('cb_mt = 0');
+    if (hasProgram) stateLines.push('cb_mt = 0');
   }
 
-  // tick: only when a speedExpression runs (§7.2/§7.4). Emission order follows
-  // writesV insertion order; each velocity key gets its FINAL rhs — a
-  // self-assignment `cb_v = cb_v` would be a no-op and lose the update
-  // (spec §7.4). User-local writes follow, then the cb_mt advance (reads
-  // inside E ran against the tick-entry state via the seeded reads map).
+  // tick (v1.3.4 revised): per-axis PAIRS in x,y,z order — E-written axes
+  // commit the folded FINAL rhs to the cb_v* store, then integrate
+  // `cb_dX = cb_dX + <same folded rhs>`. The integration INLINES the rhs
+  // TEXT (not the cb_vX variable): tick writes are parallel — every rhs
+  // reads pre-update state, so reading the variable would lag one tick;
+  // inlining = current-tick velocity, matching MOD move→integrate order
+  // and the flat form's applyWrites→integrate path. Unwritten axes
+  // integrate the constant seed (program present → 0, MOD customMove
+  // nanToZero semantics; absent → speed3 per axis). User-local writes
+  // follow, then the cb_mt advance last (E reads ran against the tick-entry
+  // state). Spec §6.2/§7.4.
   const tickLines: string[] = [];
-  if (hasProgram) {
-    for (const [name, rhs] of writesV) tickLines.push(`cb_${name} = ${rhs}`);
+  if (stateGate) {
+    if (motionGate) {
+      for (const [a, axis] of ['vx', 'vy', 'vz'].entries()) {
+        const folded = writesV.get(axis);
+        const seed = hasProgram ? 0 : (speed[a] ?? 0);
+        const rhs = folded ?? (Number.isFinite(seed) ? fmt(seed) : '0');
+        if (folded !== undefined) tickLines.push(`cb_${axis} = ${rhs}`);
+        const d = `cb_d${axis.slice(1)}`;
+        tickLines.push(`${d} = ${d} + ${rhs}`);
+      }
+    }
     for (const [target, rhs] of writesU) {
       tickLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
     }
-    tickLines.push(`cb_mt = cb_mt + ${fmt(speedStep)}`);
+    if (hasProgram) tickLines.push(`cb_mt = cb_mt + ${fmt(speedStep)}`);
   }
 
-  // frame: position integration + committed color + destroy scaling
-  // (spec §7.4 v1.3: the gate-frame mechanism is RETIRED — conditional
-  // culling moved to native filter/where, §7.3; no cb_keep lines ever).
+  // frame (v1.3.4 revised): absolute-position mirror lines FIRST when the
+  // chain moves — `pos.X = initial.pos.X + cb_dX` per axis. `initial` is
+  // captured AFTER the init writes (Kotlin RecipeRuntime L530 / web
+  // emission.ts L549), so spawn is exact: cb_d = 0 → pos = initial, no
+  // flash. frame reads state without advancing the sim (doc/emitter-block.md
+  // L29), so position accrues per tick while rendering only mirrors it —
+  // frame-rate independent. Committed color + destroy scaling follow; the
+  // caller skips the section when empty (spec §7.4).
   const frameLines: string[] = [];
-  if (hasProgram || hasSpeed) {
-    // All three axes always: seeds above declare every cb_v* (zeros integrate
-    // to no-ops; spec §7.1 L306-310 / §7.4 L374-375 templates).
-    for (const axis of AXIS_NAMES) {
-      frameLines.push(`pos.${axis} = pos.${axis} + cb_v${axis} * dt * 20`);
-    }
-    if (colorWrites.size > 0) {
-      const cr = colorWrites.get('cr') ?? initColorReads[0];
-      const cg = colorWrites.get('cg') ?? initColorReads[1];
-      const cb = colorWrites.get('cb') ?? initColorReads[2];
-      const alpha = colorWrites.get('alpha') ?? initColorReads[3];
-      frameLines.push(`color = rgb(${cr}, ${cg}, ${cb})`);
-      frameLines.push(`color.a = ${alpha}`);
-    }
-    if (destroyWrite !== null) {
-      frameLines.push(`scale = (((${destroyWrite}) != 0) ? 0 : 1)`);
-    }
+  if (motionGate) {
+    frameLines.push('pos.x = initial.pos.x + cb_dx');
+    frameLines.push('pos.y = initial.pos.y + cb_dy');
+    frameLines.push('pos.z = initial.pos.z + cb_dz');
+  }
+  if (colorWrites.size > 0) {
+    const cr = colorWrites.get('cr') ?? initColorReads[0];
+    const cg = colorWrites.get('cg') ?? initColorReads[1];
+    const cb = colorWrites.get('cb') ?? initColorReads[2];
+    const alpha = colorWrites.get('alpha') ?? initColorReads[3];
+    frameLines.push(`color = rgb(${cr}, ${cg}, ${cb})`);
+    frameLines.push(`color.a = ${alpha}`);
+  }
+  if (destroyWrite !== null) {
+    frameLines.push(`scale = (((${destroyWrite}) != 0) ? 0 : 1)`);
   }
 
   return { stateLines, tickLines, frameLines };
@@ -1284,15 +1317,17 @@ function emitConditionalFlat(args: {
     // target declared variables only — output fields hard-fail there).
     moveStmts.push(...colorMoves);
     for (const axis of AXIS_NAMES) {
-      // §7.3 L438: move reads the cb_v* speed variables (seeded above and
-      // written by the E translation).
-      moveStmts.push(`pos.${axis} = pos.${axis} + cb_v${axis} * dt * 20`);
+      // §7.3 (v1.3.4): move copies the cb_v* speed variables into the engine
+      // velocity registers EVERY tick per particle; the engine integrates
+      // pos += vel per tick (emission.ts L166/L175-176). Manual `dt * 20`
+      // position integration is retired (frame-rate dependent, wrong scale).
+      moveStmts.push(`velocity.${axis} = cb_v${axis}`);
     }
   } else if (!(args.sp[0] === 0 && args.sp[1] === 0 && args.sp[2] === 0)) {
-    // Static speed3 (no speedExpression): inline constant velocity (§7.3
-    // L431-433); dt*20 integration factor keeps frame-rate independence (§7.4).
+    // Static speed3 (no speedExpression): inline constant velocity per axis
+    // into the registers (§7.3); the engine integrates uniform motion.
     for (const [i, axis] of AXIS_NAMES.entries()) {
-      moveStmts.push(`pos.${axis} = pos.${axis} + ${fmt(args.sp[i] ?? 0)} * dt * 20`);
+      moveStmts.push(`velocity.${axis} = ${fmt(args.sp[i] ?? 0)}`);
     }
   }
   if (destroyRhs !== null) {

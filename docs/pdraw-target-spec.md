@@ -1,6 +1,20 @@
 # cb2pdraw → `/pdraw` 代码生成规格（唯一真相文档）
 
-> 状态：v1.3.3（v1.3.3：输入词法（§1.3）新增单引号字符串 `'...'` 为带引号 token——MOD 表达式/元组赋值
+> 状态：v1.3.4（v1.3.4：**运动模型修正**——胶片条实测证明旧速度链全静态：`initialPosition` 在 init
+> 写入之后才捕获（Kotlin `RecipeRuntime` L530），`(pos - initial.pos)` 出生瞬时恒 0；且 `dt` 为常量 1.0
+> （`RecipeExpressions.kt` L355/L369，非时间增量）、frame 相位按渲染帧求值——旧模板
+> `pos.<a> = pos.<a> + cb_v* * dt * 20` 帧率相关且量纲错误。**块版发射器没有 velocity 写通道**
+> （校验器硬约束：tick 写入目标=state 变量 only，`emitter-block.ts` L71；frame 可写字段仅
+> `pos/color/scale`，L21+L74；Kotlin `RecipeExpressions.kt` L123 `requireLocalized(frame.keys ⊆
+> visualOutputs)` 同构；第一版"tick 写 `velocity.x`"方案被 ParticleViewer validate 拒绝
+> `Unsupported output property`），改为双引擎原生的**state 增量累加 + frame 绝对位置写入**模型：
+> tick 累加 `cb_d<a> = cb_d<a> + <速度 RHS>`，frame 写 `pos.<a> = initial.pos.<a> + cb_d<a>`
+> （pd `doc/emitter-block.md` L17-21 orbit 例即此模型；出生瞬时 cb_d=0 → pos=initial，无闪现）。
+> flat 形态 B 的 `move { velocity.<a> = cb_v* }` 合法且引擎原生（`emitter.ts` 输出正则 +
+> `emission.ts` `applyWrites` L671-676 写 velocity；每 tick `applyWrites`→`integrate` L175-177，
+> 与 Kotlin `integrate()` L559-569 同构）。§6.2 速度表 `x,y,z/dis,s1,s2` 改命令原点局部系 `pos.*`；
+> `vx,vy,vz` 块版读写一律 `cb_v*` state 变量；§6.3/§7.1/§7.3/§7.4/§11-D4/D11 同步；
+> v1.3.3：输入词法（§1.3）新增单引号字符串 `'...'` 为带引号 token——MOD 表达式/元组赋值
 > 实参惯用单引号包裹（如 `'s1=t;s2=0;dis=2'`、`'i=0.1*sin(t/5);(vx,vy,vz)=(x*i,y*i,z*i)'`），单引号内
 > 不做转义处理、`\` 按字面保留；双引号行为不变；
 > v1.3.2：形态 B 改为**实证核验**的 flat 语法——各 section 以空格衔接（`;` 仅允许在
@@ -302,18 +316,33 @@ conditional 家族 → flat `update`，§7.3 形态 B，**作用域更窄**，�
 | 字段 | 读取绑定 | 写入目标 |
 |---|---|---|
 | `t` | `cb_mt`（state） | 只读（每 tick 重置；写入→忽略+`W-RO-T`） |
-| `x,y,z` | `(pos.x - initial.pos.x)` 等（中心=生成点；Kotlin inputVectors：`initial.pos` 是 vec3 组名，裸 `initial` 非合法变量） | 只记录（`W-REC-X`：写入不产生运动） |
-| `dis,s1,s2` | `dis = sqrt(pow(pos.x-initial.pos.x,2) + pow(pos.y-initial.pos.y,2) + pow(pos.z-initial.pos.z,2))` 规范距离（双引擎合法集；`length(...)` 为 web-only，不用）；`s1 = atan2(z, x)`；`s2 = atan2(y, sqrt(pow(x,2) + pow(z,2)))` | 只记录 |
+| `x,y,z` | `pos.x`/`pos.y`/`pos.z`（命令原点局部系——与 §7.3 形态 B 网格偏移、pd `doc/emitter-block.md` frame 例的锚点局部系同系；v1.3.4：旧绑定 `(pos.x - initial.pos.x)` 出生瞬时恒 0——Kotlin 在 init 写入后才捕获 `initialPosition`（RecipeRuntime L530），速度链因此死亡，胶片条实证） | 只记录（`W-REC-X`：写入不产生运动） |
+| `dis,s1,s2` | 与 `x,y,z` 同系（v1.3.4）：`dis = sqrt(pow(pos.x,2) + pow(pos.y,2) + pow(pos.z,2))` 规范距离（双引擎合法集；`length(...)` 为 web-only，不用）；`s1 = atan2(pos.z, pos.x)`；`s2 = atan2(pos.y, sqrt(pow(pos.x,2) + pow(pos.z,2)))` | 只记录 |
 | `initial` | 裸 `initial` → 绑定 `initial.pos`（vec3 读） | — |
 | `dx,dy,dz,ddis,ds1,ds2,cx,cy,cz` | 首 tick 常量偏移（=生成时偏移，通常 0） | 只记录 |
 | `cr,cg,cb,alpha` | 当前渲染色：若本表达式写过该键→内联；否则 frame 端 `color` 直读 | tick 内合成最终写；frame 端 `color = rgb(...)`/`color.a = ...` |
-| `vx,vy,vz` | 读=当前 state 值（内联环境） | state `cb_vx/cb_vy/cb_vz`（tick 内每键**最后一次写入**生效，读取处内联复制） |
+| `vx,vy,vz` | 块版读=`cb_v*` **state 变量**（更新前值，并行赋值语义；块版无 velocity 写通道，寄存器概念退役）；形态 B 读=`cb_v*` 变量（§7.3） | 两形态同：写 `cb_v*` state 变量（每键**最后一次写入**生效，读取处与积分行内联复制折叠 RHS）；形态 B `move` 每 tick 复制到引擎速度寄存器 |
 | `destroy` | — | frame `scale = (<expr> != 0) ? 0 : 1;` + `W-DESTROY`（近似：不可见而非移除） |
 | `age,life` | 引擎输入 | 只读 |
 
+**运动模型（v1.3.4，旧 D11 决议）**：两形态分踞引擎原生通道——
+- **flat 形态 B**：`move` 写 `velocity.<a>`（合法输出键），每 tick `applyWrites` 后引擎积分
+  `velocity += acceleration; position += velocity`（web `src/preview/emission.ts` L166+L175-177，
+  Kotlin `RecipeRuntime.integrate()` L559-569 含 writesX 守卫，同构）；速度单位 = blocks/tick = MOD。
+- **块版形态 A**：发射器**无 velocity/acceleration 写通道**——tick 写入目标仅 state 变量
+  （`emitter-block.ts` L71 `readPhase(phased.tick, …, state, …)`；Kotlin 同构），frame 可写字段仅
+  `pos/color/scale`（L21 `visual`；Kotlin `RecipeExpressions.kt` L123）。运动模型 = pd
+  `doc/emitter-block.md` L17-21 orbit 例的推广：**state 增量累加 + frame 绝对位置写入**——
+  tick 每刻累加 `cb_d<a> = cb_d<a> + <速度 RHS>`（并行语义：RHS 读更新前值，积分用当 tick
+  新速度=RHS 内联），frame 每渲染帧写 `pos.<a> = initial.pos.<a> + cb_d<a>`（`initial` 在 init
+  写入后捕获——RecipeRuntime L530 / emission.ts L549——出生瞬时 cb_d=0 → pos=initial，无闪现）。
+  tick 按刻（20Hz）推进、frame 只读状态不推进模拟（doc L29），与 MOD 每 tick 积分语义一致。
+`acceleration` 缺省 0（两形态）；`dt` 为**常量 1.0**（Kotlin `RecipeExpressions.kt` L355/L369，
+非时间增量）——旧模型 `frame { pos.x = pos.x + cb_vx * dt * 20; }` 帧率相关且量纲错误，v1.3.4 退役。
+
 ### 6.3 赋值语义
 - MOD 普通赋值是**并行赋值**：所有 RHS 先以旧环境求值，再统一绑定。翻译：
-  - 字段名目标（`vx`、`x` 等 §6.2 表内名）→ 按字段语义处理（位置写入/速度 state 键），
+  - 字段名目标（`vx`、`x` 等 §6.2 表内名）→ 按字段语义处理（位置写入/速度键 `cb_v*` state 变量），
     派生名用建议语义名 `cb_<语义>_<ver>`；
   - **用户自定义名**（`r`、`u2` 等非字段名）→ 一律 `let cb_var_<name>_<ver> = <RHS[旧env]>;`
     （`cb_var_` 前缀 = 铁律 B），随后环境绑定 `name → cb_var_<name>_<ver>`；
@@ -324,10 +353,12 @@ conditional 家族 → flat `update`，§7.3 形态 B，**作用域更窄**，�
 - 元组赋值 `(vx,vy,vz) = ((random(),random(),random())-0.5)*t/100`：
   解析为 LHS 元组 × RHS 元组逐分量配对（分量数不等 → `W-TUPLE-ARITY` 诊断，
   按最短配对并告警）；RHS 元组算术逐分量映射。
-- tick 阶段状态键受 setOnce 限制：对同一键的多次写入在**编译期**折叠为最后一次写入
-  （RHS 内联复制读取点语义），tick 中每键恰一行 `cb_vx = <finalRhs>;`。
-- NaN 语义：MOD 速度 NaN 轴 → `nanToZero`=0。pdraw 翻译：state 种子即 0 值轴
-  （见 §7.5 种子策略），无需运行时 NaN 处理。
+- 速度键受 setOnce 限制：对同一键的多次写入在**编译期**折叠为最后一次写入
+  （RHS 内联复制读取点语义），块版 tick 中每速度键恰一行 `cb_vx = <finalRhs>;` state 写入
+  （积分行 `cb_dx = cb_dx + <同一 finalRhs>` 内联同文本，保证用当 tick 新速度——并行语义下
+  积分行若读 `cb_vx` 变量会取到更新前值）；形态 B 为 `cb_vx = <finalRhs>` 变量 + `move` 复制，§7.3。
+- NaN 语义：MOD 速度 NaN 轴 → `nanToZero`=0。pdraw 翻译：未写轴的积分行即
+  常量 0（见 §7.4），无需运行时 NaN 处理。
 
 ### 6.4 命名卫生
 - 派生名格式 `cb_<语义>_<版本>`；语义名取字段名或 `off/v/t/keep` 等短名；
@@ -346,12 +377,17 @@ pdraw particle emitter cb_normal_<N> at <POS> {
     life <L>; \                              // 规则见下；age==0 时省略本行
     init { let cb_ox = <gauss(dx,i,s1)>; let cb_oy = <gauss(dy,i,s2)>; let cb_oz = <gauss(dz,i,s3)>;
            pos.x = pos.x + cb_ox; pos.y = pos.y + cb_oy; pos.z = pos.z + cb_oz; }; \
-    [speed3≠0 或 speedExpression 存在时：]
-    state { cb_vx = <seedVx>; cb_vy = <seedVy>; cb_vz = <seedVz>; cb_mt = 0; }; \
     [speedExpression 存在：]
-    tick { cb_vx = <速度v折叠最终RHS>; ...; cb_mt = cb_mt + <speedStep>; }; \
-    frame { pos.x = pos.x + cb_vx * dt * 20; pos.y = pos.y + cb_vy * dt * 20;
-            pos.z = pos.z + cb_vz * dt * 20; [颜色/destroy 写入]; }; \
+    state { [cb_vx = 0; cb_vy = 0; cb_vz = 0;] cb_dx = 0; cb_dy = 0; cb_dz = 0;
+            [cb_var_<name>_<ver> = 0;] [cb_mt = 0;] }; \
+    [speed3≠0 或 speedExpression 存在：]
+    tick { [cb_vx = <E 折叠最终 RHS>;] cb_dx = cb_dx + <速度 RHS x>; \
+           [cb_vy = <同>;] cb_dy = cb_dy + <同 y>; [cb_vz = <同>;] cb_dz = cb_dz + <同 z>; \
+           [E 用户局部写入;] [cb_mt = cb_mt + <speedStep>;] }; \
+    [运动或颜色/destroy 写入存在：]
+    frame { [pos.x = initial.pos.x + cb_dx; pos.y = initial.pos.y + cb_dy; pos.z = initial.pos.z + cb_dz;]
+            [color = rgb(<r>, <g>, <b>); color.a = <a>;]
+            [scale = ((<destroy'>) != 0) ? 0 : 1;] }; \
     look { texture <P>; color = rgb(<r>, <g>, <b>); alpha = <a>; glow none; };
 }
 ```
@@ -360,9 +396,11 @@ pdraw particle emitter cb_normal_<N> at <POS> {
   三条 `pos.<a> = pos.<a> + ...` 行恒在，D13）。
 - `count == 0` → 跳过整条命令 + `W-COUNT0`（注释保留原命令）。
 - `count > 1048576` → 截断至上限 + `W-COUNTCLAMP`。
-- speed3 种子：`speedExpression` 存在 → 种子全 0（MOD customMove 语义：一旦写速度轴，
-  setPos(prev) 覆盖原版速度；未写轴 nanToZero=0）；speedExpression 缺省 → 种子 = speed3
-  （frame 匀速积分近似原版物理，偏差 §11-D4）。
+- speed3 / 种子规则（v1.3.4）：`speedExpression` 存在 → 未写轴的积分行 = 常量 0
+  （MOD customMove 语义：一旦写速度轴，setPos(prev) 覆盖原版速度；未写轴 nanToZero=0
+  且恒 0）；`speedExpression` 缺省 → 积分行 = speed3 逐轴常量（tick 累加 cb_d* +
+  frame 绝对位置写入，匀速直线运动，偏差 §11-D4）；此情形 state 仅需 `cb_dx/cb_dy/cb_dz = 0`
+  三条种子（无 cb_v*、无 cb_mt、无用户局部）。
 
 ### 7.2 parameter 家族（8 变体统一）
 样本数 `N = max(1, floor((end - begin) / step) + 1)`（浮点累加循环的等价闭式；
@@ -429,7 +467,7 @@ pdraw particle compose cb_cond_<N> at <POS> { \
 
 **形态 B —— flat 单行发射器 + `filter`（有任何运动，或谓词非 where-legal）**：
 ```
-pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] pos.x = pos.x + <vxExpr> * dt * 20; pos.y = pos.y + <vyExpr> * dt * 20; pos.z = pos.z + <vzExpr> * dt * 20; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow false [life <L>] burst instanced
+pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] velocity.x = cb_vx; velocity.y = cb_vy; velocity.z = cb_vz; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow false [life <L>] burst instanced
 ```
 （flat 语法核验——v1.3.2 实证修正：`src/command/emitter.ts` section 分派 L89-97、`filter` 的公式
 **必须带引号**（`filter "<expr>"`，readFormula 按带引号字符串读取；裸括号公式会报 `issue.formula`，
@@ -448,15 +486,18 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 - **单物理行**：ParticleViewer 的 mcfunction 读取器把 ` \` 续行拼接为一条逻辑命令；单行命令
   无需续行。golden 语法测试对该形态按正则精确豁免（以 `pdraw particle emitter` 开头、
   `burst <mode>` 结尾的单行）。
-- **静态速度**（无 speedExpression，speed3 非全 0）：`move` 内联 speed3 常量；全 0 但谓词
-  非 where-legal → 省略 `move` 段。积分因子 `dt * 20` 与 §7.4 一致（flat/phased 运行时
-  `dt` 均为 1，核验：`src/preview/emission.ts` `particleVars` L636——字面同形保持视差校准不变）。
+- **静态速度**（无 speedExpression，speed3 非全 0）：`move` 内联 speed3 逐轴常量
+  `velocity.x = <V>; velocity.y = <V>; velocity.z = <V>;`（引擎每 tick 积分，v1.3.4；
+  旧 `pos.<a> = pos.<a> + <V> * dt * 20` 每 tick 放大 20 倍且帧率相关，退役）；
+  全 0 但谓词非 where-legal → 省略 `move` 段。
 - **动态速度**（speedExpression 存在）：种子**空格衔接**——`with variable cb_vx 0 with variable cb_vy 0
   with variable cb_vz 0`（speedExpression 存在时种子=0，§7.4 规则沿用；speed3 让位）→ 颜色种子（E 写颜色
   时四个 `cb_cr/cb_cg/cb_cb/cb_ca` 全量种子 = 头部常量）→ 用户局部变量种子（`cb_var_*` 0，§6.3）→
   `with variable cb_mt 0` **最后**（先于 `update`，作用域按流序构建）；
   `update { <E 翻译>; cb_mt = cb_mt + <speedStep>; }`——E 在前、t 推进在后（与 MOD `data.t = moveT` 先行
-  一致）；E 写的每个速度键在 update 内恰一行（折叠为最后一次写入，禁止自赋值）。**update 是发射器级作用域 `{t, dt, time, variables, lets}`**
+  一致）；E 写的每个速度键在 update 内恰一行（折叠为最后一次写入，禁止自赋值）；
+  `move` 每 tick 每粒子把变量复制到速度寄存器：`velocity.x = cb_vx; velocity.y = cb_vy;
+  velocity.z = cb_vz;`（三轴恒在，种子已声明；引擎每 tick 积分，v1.3.4）。**update 是发射器级作用域 `{t, dt, time, variables, lets}`**
   （核验：`src/command/emitter.ts` L149-161 + `src/preview/emission.ts` `emitterClock`
   L581-586——无 `pos`/`i`/`age`/`life`/颜色输入）：
   - E 读 `t` → `cb_mt`（变量，可读）；E 速度键写入 → `cb_v*` 变量；
@@ -474,21 +515,36 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 - 引擎硬上限：采样数 > 2,147,483,647 引擎拒绝（`G > 1e7` 已先拒，正常不可达）。
 
 ### 7.4 speedExpression 动态链（与 7.1/7.2 组合）
-- `state { cb_mt = 0; [cb_v* 种子：速度表达式存在时=0；否则=speed3]; }`
-- `tick { <E 翻译：读取内联、E 写的每个速度键一行 `cb_v* = <最终RHS>`（禁止自赋值
-  `cb_v* = cb_v*`——no-op 会丢更新语义）、颜色键合成>; cb_mt = cb_mt + <speedStep>; }`
-  语句顺序：先 E 的翻译（E 读到的是旧 `cb_mt`，与 MOD `data.t = moveT` 先行一致），
-  再 t 推进一行。
-- `frame { pos.x = pos.x + cb_vx * dt * 20; pos.y = pos.y + cb_vy * dt * 20;
-  pos.z = pos.z + cb_vz * dt * 20;
+- `state { [cb_vx = 0; cb_vy = 0; cb_vz = 0;] cb_dx = 0; cb_dy = 0; cb_dz = 0;
+  [cb_var_<name>_<ver> = 0;] [cb_mt = 0;] }`（v1.3.4 修订：块版无 velocity 写通道，
+  速度寄存器 = `cb_v*` **state 变量**（仅 speedExpression 存在时声明——E 可能读写）；
+  `cb_d*` = 位置增量累加器（恒定声明）；state 段在 tick 段存在时必在（tick 写入目标
+  必须已声明，否则 `issue.output`）；无运动且无用户局部时整段省略）
+- `tick { [cb_vx = <E 最终 RHS>;] cb_dx = cb_dx + <速度 RHS x>; [cb_vy = <同>;]
+  cb_dy = cb_dy + <同 y>; [cb_vz = <同>;] cb_dz = cb_dz + <同 z>;
+  [E 用户局部写入;] cb_mt = cb_mt + <speedStep>; }`——每轴两行相邻：E 写的轴先折叠写
+  `cb_vX`（禁止自赋值——no-op 丢更新语义），再积分 `cb_dX = cb_dX + <同一折叠 RHS 文本>`
+  （积分行**内联 RHS 而非读 `cb_vX` 变量**——并行语义下 tick 全部行 RHS 读更新前值，
+  读变量会慢一拍；内联即当 tick 新速度，与 MOD move→积分顺序及引擎 flat 路径
+  applyWrites→integrate 同构）；E 读 `vx,vy,vz` 内联为 `cb_v*`（更新前值）；未写轴积分行
+  = 常量 0（有 E→§7.1 规则；无 E→speed3 逐轴常量）；语句顺序：速度/积分行在前、E 用户
+  局部写入次之、t 推进行最后（E 读到的是旧 `cb_mt`，与 MOD `data.t = moveT` 先行一致）。
+- `frame { [pos.x = initial.pos.x + cb_dx; pos.y = initial.pos.y + cb_dy; pos.z = initial.pos.z + cb_dz;]
   [color = rgb(...); color.a = ...;] [scale = (<destroy expr> != 0) ? 0 : 1]; }`
+  （v1.3.4 修订：frame 写**绝对位置**=出生位置+累计增量（pd `doc/emitter-block.md` orbit 例
+  同模型；`initial` 在 init 写入后捕获，出生瞬时 cb_d=0 → 无闪现；frame 只读 state 不推进
+  模拟，按渲染帧求值——位置由 tick 累加、渲染只镜像，帧率无关）；无运动且无颜色/destroy
+  写入时省略整段）
 - **gate frame 行机制 v1.3 退役**：旧版“无 speedExpression 的裸 conditional 也要门控”
   的 `frame { scale = cb_keep; color.a = color.a * cb_keep; }` 不再发出——conditional
   剔除已改原生 filter/where（§7.3），无 `cb_keep` 概念。本节约束仅适用于块版
   速度链（parameter/normal 家族 customMove）；conditional 家族动态链见 §7.3 形态 B
   （flat `update` 版，作用域更窄）。
-- 积分因子 `dt * 20`：`dt` 为秒（1 tick = 0.05s），把“每 tick 速度”换算到渲染帧
-  步长，保证帧率无关（偏差 D11）。
+- 积分通道二分（v1.3.4 修订，旧 D11 决议关闭）：**块版**=手动 state 累加（tick `cb_d*` +
+  frame 绝对写入，上面两行）；**flat 形态 B**=引擎每 tick 积分 move 写入的
+  `velocity.<a>`（emission.ts L166 applyWrites → L175-177 integrate，Kotlin integrate()
+  L559-569 同构）。速度单位=blocks/tick=MOD move 语义；`dt` 为常量 1.0（RecipeExpressions
+  L355/L369），非秒，旧 `dt * 20` 手动积分退役（§6.2 运动模型段）。
 - 颜色组件回退：E 未写的 cr/cg/cb/alpha 组件 = **编译期已知的初始渲染色常量**
   （精确值，非近似——未写组件永不被 E 改变；初始色按 §2 各家族规则：头部色或
   rgba 家族 1,1,1,1 或 pos-expr 写入结果）。
@@ -581,8 +637,10 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
   同一输入可复现，轨迹分布一致但具体抽样不同。
 - **D2 高斯**：normal 散布用 Box-Muller 种子化近似 `nextGaussian()`。
 - **D3 age=0 寿命**：MOD 不设 lifetime（原版按粒子类型）；pdraw 缺省 80 ticks。
-- **D4 speed3 物理**：原版粒子重力/阻力不建模；speed3 翻译为匀速直线积分
-  （customMove 情况下由速度表达式接管，误差极小）。
+- **D4 speed3 物理**：原版粒子重力/阻力不建模；speed3 翻译为逐 tick 恒速增量
+  （块版：tick 累加 `cb_d*` + frame 绝对位置写入；flat 形态 B：`move` 写速度寄存器、
+  引擎每 tick 积分匀速直线运动；customMove 情况下由速度表达式逐轴接管，
+  未写轴常量种子，误差极小）。
 - **D5 conditional 计数（v1.3 已解决）**：~~MOD 不生成未过谓词的单元；pdraw 生成全部
   但缩为 0 透明（视觉等价；计数不等价）~~ → v1.3 原生剔除：形态 A `where` 静态裁剪、
   形态 B 出生期 `filter`，未过单元**根本不生成**，计数与 MOD 等价。`filter` 在出生
@@ -595,8 +653,16 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 - **D9 表达式缺省色**：RGBA 家族假设 `cr/cg/cb/alpha` 结构体缺省 1.0（白色），
   与 spawnTickParticle rgba 重载的 1,1,1,1 一致。
 - **D10 贴图存在性**：非 minecraft 命名空间贴图引用按词法透传，存在性以集成校验为准。
-- **D11 帧率积分**：frame 端速度积分乘 `dt * 20`（dt 单位为秒）；MOD 的 move 是每
-  tick 一次。若 ParticleViewer 对 `dt` 的实际语义不同，以集成校验/预览实测校准。
+- **D11 帧率积分（v1.3.4 已解决）**：~~frame 端速度积分乘 `dt * 20`（dt 单位为秒）~~ →
+  胶片条实证：`dt` 为常量 1.0、frame 相位按渲染帧求值、`(pos - initial.pos)` 读取出生瞬时
+  恒 0，旧模型帧率相关且量纲错误。第一版修正（tick 写 `velocity.x/y/z`）又被校验器拒绝——
+  块版发射器 tick 写入目标仅 state 变量（`emitter-block.ts` L71）、frame 可写仅
+  `pos/color/scale`（L21+L74；Kotlin `RecipeExpressions.kt` L123 同构），velocity 非块版
+  写通道。最终模型：**块版** = state 增量累加 `cb_d<a>`（tick 每刻）+ frame 绝对位置写入
+  `pos.<a> = initial.pos.<a> + cb_d<a>`（pd `doc/emitter-block.md` L17-21 orbit 例同模型，
+  帧率无关）；**flat 形态 B** = `move` 写 `velocity.<a>`（合法，`applyWrites` L671-676）+
+  引擎每 tick 积分（emission.ts L175-177 ≡ Kotlin integrate() L559-569）。实证门：
+  ParticleViewer validate + filmstrip（§10.3）。
 - **D12 透传函数集收窄**：`length/normalize/dot/cross/rotateY/rotateZ/lerp/
    cosh/sinh/tanh/trunc/log10` 移出透传集（web-only 函数或 Kotlin 成员-only 方法；
    移出后 `W-UNKNOWN-ID` 警告 + 原样输出，引擎侧仍可能报错，警告已预警）。

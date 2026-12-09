@@ -199,44 +199,63 @@ describe('particle id handling', () => {
 });
 
 // ---------------------------------------------------------------------------
-// velocity: Rule A seeding, motion frame (Iron law A)
+// velocity: block-form state-delta motion model (v1.3.4 revised — block
+// emitters have NO velocity write channel, spec §6.2/§11-D11)
 // ---------------------------------------------------------------------------
 
 describe('velocity handling', () => {
-  it('a speedExpression forces all three axis seeds to 0 and emits the motion frame', () => {
+  it('a speedExpression writes cb_v* state + per-tick cb_d* integration (unwritten axis = 0)', () => {
+    // pos(0,0,0) rgb(1,1,1,1) speed3(0,0,0) range(.1,.1,.1) count=5 age=10
     const r = transpileDetailed(
       '/particleex normal stone 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1"',
     );
-    expect(r.output).toContain('cb_vx = 0;');
-    expect(r.output).toContain('cb_vy = 0;');
-    expect(r.output).toContain('cb_vz = 0;');
-    expect(r.output).toContain('cb_vy = 1;'); // the translated program assignment
+    // Velocity store commit (folded final rhs) + delta integration inlining
+    // the SAME rhs text (parallel-write semantics, spec §7.4).
+    expect(r.output).toContain('cb_vy = 1;');
+    expect(r.output).toContain('cb_dx = cb_dx + 0;');
+    expect(r.output).toContain('cb_dy = cb_dy + 1;');
+    expect(r.output).toContain('cb_dz = cb_dz + 0;');
     expect(r.output).toContain('state {');
-    expect(r.output).toContain('frame {');
-    expect(r.output).toContain('pos.x = pos.x + cb_vx * dt * 20;');
-    expect(r.output).toContain('pos.y = pos.y + cb_vy * dt * 20;');
-    expect(r.output).toContain('pos.z = pos.z + cb_vz * dt * 20;');
+    // Block form never writes velocity.* — validator rejects it.
+    expect(r.output).not.toContain('velocity.');
+    expect(r.output).not.toContain('dt * 20');
   });
 
-  it('constant speed3 seeds the axis registers in the state block', () => {
+  it('constant speed3 emits cb_d* seeds + delta integration (no cb_v*, no cb_mt)', () => {
+    // pos(0,5,0) rgb(1,1,1,1) speed3(.1,.1,.1) range(.2,.2,.2) count=30 age=40
     const r = transpileDetailed(
       '/particleex normal flame 0 5 0 1 1 1 1 0.1 0.1 0.1 0.2 0.2 0.2 30 40',
     );
-    expect(r.output).toContain('cb_vx = 0.1;');
-    expect(r.output).toContain('cb_vy = 0.1;');
-    expect(r.output).toContain('cb_vz = 0.1;');
-    expect(r.output).toContain('pos.x = pos.x + cb_vx * dt * 20;');
-    expect(r.output).toContain('pos.y = pos.y + cb_vy * dt * 20;');
-    expect(r.output).toContain('pos.z = pos.z + cb_vz * dt * 20;');
+    expect(r.output).toContain('cb_dx = cb_dx + 0.1;');
+    expect(r.output).toContain('cb_dy = cb_dy + 0.1;');
+    expect(r.output).toContain('cb_dz = cb_dz + 0.1;');
+    expect(r.output).toContain('state {');
+    // Speed3-only: integrating axes need delta seeds, velocity-store seeds
+    // would have no reader/writer (cb_v*) — and tick writes need declaration
+    // (emitter-block.ts L103 issue.output), so state IS present.
+    expect(r.output).not.toContain('cb_vx');
+    expect(r.output).not.toContain('cb_mt');
+    expect(r.output).not.toContain('velocity.');
+    expect(r.output).not.toContain('dt * 20');
+  });
+
+  it('frame mirrors absolute position from initial + accumulated deltas', () => {
+    const r = transpileDetailed(
+      '/particleex normal stone 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1"',
+    );
+    expect(r.output).toContain('pos.x = initial.pos.x + cb_dx;');
+    expect(r.output).toContain('pos.y = initial.pos.y + cb_dy;');
+    expect(r.output).toContain('pos.z = initial.pos.z + cb_dz;');
   });
 
   it('velocity assignments never touch cb_t / cb_mt (Iron law A)', () => {
     const r = transpileDetailed(
       '/particleex tickparameter flame 0 0 0 1 1 1 1 0 0 0 0 6.28 "x=cos(t);z=sin(t)" 0.5 5 "vy=1"',
     );
-    // motion state uses cb_v* registers; cb_t belongs to the static parameter
-    // position and cb_mt to the motion integrator — they are separate slots.
+    // motion lives on the cb_v*/cb_d* state chain; cb_t belongs to the static
+    // parameter position and cb_mt to the tick clock — they are separate slots.
     expect(r.output).toContain('cb_vy = 1;');
+    expect(r.output).toContain('cb_dy = cb_dy + 1;');
     expect(r.diagnostics.map((d) => d.code)).not.toContain(DIAG.RO_T);
   });
 });
@@ -312,7 +331,11 @@ describe('conditional family emission', () => {
     expect(flat!.indexOf('with variable cb_mt 0')).toBeLessThan(flat!.indexOf('update {'));
     expect(flat!).toContain('cb_vy = ');
     expect(flat!).toContain('cb_mt = cb_mt + 0.05');
-    expect(flat!).toContain('pos.x = pos.x + cb_vx * dt * 20;');
+    // v1.3.4: move copies the cb_v* variables into the engine velocity
+    // registers every tick — the engine integrates pos += vel per tick.
+    expect(flat!).toContain('velocity.x = cb_vx;');
+    expect(flat!).toContain('velocity.y = cb_vy;');
+    expect(flat!).toContain('velocity.z = cb_vz');
     expect(flat).toContain('life 60');
     // Flat look is a bare key-value section: static hex color, glow false.
     expect(flat).toContain('look texture particle:minecraft:blaze color #ffffff glow false');
