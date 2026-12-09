@@ -564,12 +564,24 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     ['dis', 'sqrt(pow(pos.x, 2) + pow(pos.y, 2) + pow(pos.z, 2))'],
     ['s1', 'atan2(pos.z, pos.x)'],
     ['s2', 'atan2(pos.y, sqrt(pow(pos.x, 2) + pow(pos.z, 2)))'],
-    ['dx', '0'],
-    ['dy', '0'],
-    ['dz', '0'],
-    ['ddis', '0'],
-    ['ds1', '0'],
-    ['ds2', '0'],
+    // MOD first-tick spawn offsets (spec §2.5/§6.2): customMove captures
+    // dx/dy/dz as spawn-minus-center once at generation. In this local frame
+    // (same anchoring as x/y/z above) that equals per-particle initial.pos.*,
+    // a constant. Radial ring formulas (`vy=f(sqrt(dx^2+dz^2)-k*t)`) need
+    // exactly this per-particle distance — binding 0 here collapses the wave
+    // to one global curve (user-reported, failing-conditional line).
+    ['dx', 'initial.pos.x'],
+    ['dy', 'initial.pos.y'],
+    ['dz', 'initial.pos.z'],
+    // Same snapshot rule for the initial spherical triple: ddis/ds1/ds2 are
+    // the spawn polar reads (CB wiki variable table: 「初始球坐标,只读副本」,
+    // cross-tick constant).
+    [
+      'ddis',
+      'sqrt(pow(initial.pos.x, 2) + pow(initial.pos.y, 2) + pow(initial.pos.z, 2))',
+    ],
+    ['ds1', 'atan2(initial.pos.z, initial.pos.x)'],
+    ['ds2', 'atan2(initial.pos.y, sqrt(pow(initial.pos.x, 2) + pow(initial.pos.z, 2)))'],
     ['cx', '0'],
     ['cy', '0'],
     ['cz', '0'],
@@ -1073,25 +1085,84 @@ interface FlatEResult {
    *  form): flat look only carries a static hex color and `update { }` may
    *  target declared VARIABLES only, so E-written color channels ride
    *  `color.r/g/b/a = cb_*` assignments here instead. Empty when E writes no
-   *  color. */
+   *  color. A channel whose final RHS reads particle-stage fields is emitted
+   *  as a DIRECT per-particle `color.<member> = <rhs>` assignment instead. */
   colorMoves: string[];
+  /** Velocity axes whose final RHS reads particle-stage fields (v1.3.5):
+   *  `move { velocity.<axis> = <rhs> }` direct per-particle assignment — the
+   *  emitter-level `update { cb_v<axis> = … }` chain cannot see particles
+   *  (pd command-v2-design §4.3), so such axes bypass the cb_v* layer. Axes
+   *  absent here keep the classic `update` + `move velocity.<axis> = cb_v<axis>`
+   *  copy (byte-identical to v1.3.4 output). */
+  velocityMoves: Map<string, string>;
+}
+
+/** Particle-stage read bindings for the flat `move { }` scope (spec §7.3
+ *  v1.3.5; pd command-v2-design §4.3 field table L375-386): MOD per-particle
+ *  identifiers the emitter-level `update { }` scope cannot supply. Bindings
+ *  mirror translateSpeedChain's velocity map: dx/dy/dz are birth-time offset
+ *  snapshots = `initial.pos.*` (local frame, anchor = command position),
+ *  x/y/z are current position = `pos.*`, dis/s1/s2 derive from the current
+ *  position, ddis/ds1/ds2 from `initial.pos.*`, age/life/progress map to the
+ *  `particle.*` fields. dx-as-spawn-offset matches the ColorblockViewer
+ *  reference wiki (Expressions.md: 「dx/dy/dz 初始相对位置(只读副本) 出生时
+ *  快照,跨 tick 不变」). */
+const PARTICLE_READBIND: ReadonlyMap<string, string> = new Map([
+  ['x', 'pos.x'],
+  ['y', 'pos.y'],
+  ['z', 'pos.z'],
+  ['dis', 'sqrt(pow(pos.x, 2) + pow(pos.y, 2) + pow(pos.z, 2))'],
+  ['s1', 'atan2(pos.z, pos.x)'],
+  ['s2', 'atan2(pos.y, sqrt(pow(pos.x, 2) + pow(pos.z, 2)))'],
+  ['dx', 'initial.pos.x'],
+  ['dy', 'initial.pos.y'],
+  ['dz', 'initial.pos.z'],
+  ['ddis', 'sqrt(pow(initial.pos.x, 2) + pow(initial.pos.y, 2) + pow(initial.pos.z, 2))'],
+  ['ds1', 'atan2(initial.pos.z, initial.pos.x)'],
+  ['ds2', 'atan2(initial.pos.y, sqrt(pow(initial.pos.x, 2) + pow(initial.pos.z, 2)))'],
+  ['age', 'particle.ageTicks'],
+  ['life', 'particle.lifeTicks'],
+  ['progress', 'particle.progress'],
+]);
+
+/** Post-substitution string test: does the emitted RHS text still contain a
+ *  particle-stage token? (initial.pos.* / particle.* / pos.x|y|z — including
+ *  tokens folded in by dis/s1/s2/ddis/ds1/ds2 bindings.) False positives are
+ *  impossible in practice: emitted cb_* variable names never contain these
+ *  substrings. */
+function usesParticleToken(rhs: string): boolean {
+  return /initial\.pos|particle\.|pos\.[xyz]/.test(rhs);
 }
 
 /**
- * Translate a conditional speedExpression into a flat `update { }` chain
- * (spec §7.3 Form B, L434-450). Mirrors translateSpeedChain's walk — parallel
- * assignment (all RHS evaluated in the pre-statement environment, folded to
- * the final write), versioned `cb_var_*` user locals, record-only writes
- * ignored — but targets the FLAT emitter update scope `{t, dt, time,
- * variables, lets}` (spec L438-440, verified against ParticleViewer
- * emitter.ts L149-161 + emission.ts emitterClock L581-586). Names outside
- * that scope — including the ones makeCtx would pass through verbatim
- * (age/life/progress/n/u) or hand back as engine inputs (i/pos/color/
- * initial) — bind to constant `0` per the spec L445-447 fallback rule,
- * because emitting them bare would hard-fail the target validator
- * (undeclared identifier). `dt` and `time` ARE in scope and stay unbound
- * (passthrough). Unknown non-passthrough names (e.g. an unassigned `r`)
- * still degrade via makeCtx: `0` + W-UNKNOWN-ID once per name.
+ * Translate a conditional speedExpression into flat emitter sections (spec
+ * §7.3 Form B, L434-450; v1.3.5 particle-stage routing). Mirrors
+ * translateSpeedChain's walk — parallel assignment (all RHS evaluated in the
+ * pre-statement environment, folded to the final write), versioned `cb_var_*`
+ * user locals, record-only writes ignored — but targets the FLAT emitter:
+ *
+ *  - Pure-emitter RHS (no particle fields) keep the v1.3.4 shape:
+ *    `update { cb_v<axis> = … }` + `move { velocity.<axis> = cb_v<axis> }`.
+ *  - RHS reading particle-stage fields (x/y/z, dx/dy/dz, dis/s1/s2,
+ *    ddis/ds1/ds2, age/life/progress — PARTICLE_READBIND) route to the
+ *    per-particle `move { }` stage directly: velocity/color writes become
+ *    `move { velocity.<axis> = … }` / `color.<member> = …`, and `destroy`
+ *    already rides `move { scale = … }`. Emitter-level `update { }` may not
+ *    reference particles (pd command-v2-design §4.3: update formulas read
+ *    declared variables, `time.*` and lets only; particle fields belong to the
+ *    particle stages), and `move` may read the post-update cb_* variables
+ *    (§4.3 L369) — so the cb_mt timer still advances in `update`.
+ *  - A user-local variable whose final RHS reads particle fields cannot be
+ *    per-particle (with-variables are emitter-level): approximated to
+ *    constant 0 + W-PARTICLE-STATE (once per name).
+ *
+ * Names outside every scope — including makeCtx passthroughs (pos/color/
+ * initial) — bind to constant `0` per the spec L445-447 fallback rule, because
+ * emitting them bare would hard-fail the target validator. `dt` and `time`
+ * ARE in scope and stay unbound (passthrough). Unknown non-passthrough names
+ * still degrade via makeCtx: `0` + W-UNKNOWN-ID once per name. cx/cy/cz bind
+ * to `0`: the emitter anchor IS the command position, so the local frame
+ * centers on it (same convention as x→pos.*).
  */
 function translateFlatE(
   program: Program,
@@ -1111,17 +1182,21 @@ function translateFlatE(
     ['cg', fmt(head[1])],
     ['cb', fmt(head[2])],
     ['alpha', fmt(head[3])],
-    // Out of update scope (spec §7.3 L438-447): bind to 0 rather than
-    // passthrough — the scope has no such inputs.
+    // Out of scope in both stages: bind to 0 rather than passthrough — bare
+    // emission would hard-fail the validator (undeclared identifier).
     ['i', '0'],
     ['pos', '0'],
     ['color', '0'],
     ['initial', '0'],
     ['n', '0'],
     ['u', '0'],
-    ['age', '0'],
-    ['life', '0'],
-    ['progress', '0'],
+    ['cx', '0'],
+    ['cy', '0'],
+    ['cz', '0'],
+    // Particle-stage fields (v1.3.5): valid ONLY inside `move { }` emissions;
+    // usesParticleToken() routes the owning RHS accordingly (or degrades user
+    // locals to 0). See PARTICLE_READBIND / command-v2-design §4.3.
+    ...PARTICLE_READBIND,
   ]);
   const ctx = makeCtx(reads, lineNo, once, diags, opts, randomState);
   const userFactory = makeVarFactory('cb_var');
@@ -1222,31 +1297,66 @@ function translateFlatE(
   for (const name of userNames.values()) seeds.push(`with variable ${name} 0`);
   seeds.push('with variable cb_mt 0');
 
+  // v1.3.5 routing: split the folded final writes by particle-field exposure.
+  // `update { }` keeps emitter-level math only (cb_v*/cb_c* chains, user
+  // locals); particle-reading RHS move to the direct `move { }` writes built
+  // below. String-level test on the FINAL folded RHS — cross-axis/cross-color
+  // reads inlined by the substitution chain (stmtWrites → reads.set) keep the
+  // particle tokens alive, so a later "pure-looking" assignment that inlines
+  // an earlier particle one is classified by its actual emitted text.
   const updateLines: string[] = [];
-  for (const [axis, rhs] of writesV) updateLines.push(`cb_${axis} = ${rhs}`);
+  const velocityMoves = new Map<string, string>();
+  for (const [axis, rhs] of writesV) {
+    if (usesParticleToken(rhs)) velocityMoves.set(axis.slice(1), rhs);
+    else updateLines.push(`cb_${axis} = ${rhs}`);
+  }
   for (const key of ['cr', 'cg', 'cb', 'alpha'] as const) {
     const rhs = writesC.get(key);
-    if (rhs !== undefined) {
+    if (rhs !== undefined && !usesParticleToken(rhs)) {
       updateLines.push(`cb_${key === 'alpha' ? 'ca' : key} = ${rhs}`);
     }
   }
   for (const [target, rhs] of writesU) {
-    updateLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
+    if (usesParticleToken(rhs)) {
+      // With-variables are emitter-level: an update line reading particle
+      // fields would eval once per tick, not per particle. Approximate to 0.
+      const name = userNames.get(target) ?? target;
+      const key = `${DIAG.PARTICLE_STATE}|${name}`;
+      if (!once.has(key)) {
+        once.add(key);
+        pushDiag(
+          diags,
+          lineNo,
+          DIAG.PARTICLE_STATE,
+          'warning',
+          `user variable '${name}' is assigned from particle-stage fields; emitter state is not per-particle, approximated to 0`,
+        );
+      }
+      updateLines.push(`${name} = 0`);
+    } else {
+      updateLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
+    }
   }
 
   // Member-wise color moves for the flat `move { }` block — only channels E
   // actually writes (unwritten cb_* would otherwise dangle). Whole `color =`
   // mixed with `color.a =` in one block reports issue.duplicate, so member-only
-  // assignments are the accepted form (probes g1/g3).
+  // assignments are the accepted form (probes g1/g3). Particle-reading channels
+  // (v1.3.5) skip the cb_c* variable round-trip and assign the engine field
+  // directly — `color.<member>` is a particle attribute legal in `move { }`.
   const colorMoves: string[] = [];
   for (const key of ['cr', 'cg', 'cb', 'alpha'] as const) {
-    if (writesC.has(key)) {
-      const member = key === 'alpha' ? 'a' : key.slice(1); // cr→r, cg→g, cb→b
-      colorMoves.push(`color.${member} = cb_${key === 'alpha' ? 'ca' : key}`);
-    }
+    const rhs = writesC.get(key);
+    if (rhs === undefined) continue;
+    const member = key === 'alpha' ? 'a' : key.slice(1); // cr→r, cg→g, cb→b
+    colorMoves.push(
+      usesParticleToken(rhs)
+        ? `color.${member} = ${rhs}`
+        : `color.${member} = cb_${key === 'alpha' ? 'ca' : key}`,
+    );
   }
 
-  return { updateLines, seeds, destroyRhs, colorWritten: writesC.size > 0, colorMoves };
+  return { updateLines, seeds, destroyRhs, colorWritten: writesC.size > 0, colorMoves, velocityMoves };
 }
 
 /**
@@ -1267,7 +1377,7 @@ function emitConditionalFlat(args: {
   posTokens: [string, string, string];
   gridFrom: string;
   gridTo: string;
-  PRED: string;
+  PRED: string | null;
   hasE: boolean;
   sp: [number, number, number];
   particle: string;
@@ -1278,12 +1388,15 @@ function emitConditionalFlat(args: {
   const parts: string[] = [
     `pdraw particle emitter ${args.name} at ${args.posTokens[0]} ${args.posTokens[1]} ${args.posTokens[2]}`,
     `sample grid from ${args.gridFrom} to ${args.gridTo} step ${fmt(unit.step)}`,
-    // §7.3: the current visitor grammar takes flat-emitter culling formulas as
-    // quoted arguments (`filter "expr"`), see ParticleViewer test/preview.test.ts.
-    `filter "${args.PRED}"`,
   ];
+  // §7.3: the current visitor grammar takes flat-emitter culling formulas as
+  // quoted arguments (`filter "expr"`), see ParticleViewer test/preview.test.ts.
+  // v1.3.5: `filter` is an optional section — a bare `null` predicate (MOD
+  // full-point semantics) omits it entirely instead of culling everything.
+  if (args.PRED !== null) parts.push(`filter "${args.PRED}"`);
   let destroyRhs: string | null = null;
   let colorMoves: string[] = [];
+  let velocityMoves: Map<string, string> = new Map();
   if (args.hasE) {
     const eRes = translateFlatE(
       parseExpression(unit.expression ?? ''),
@@ -1308,6 +1421,7 @@ function emitConditionalFlat(args: {
     parts.push(`update { ${updateBody.join('; ')} }`);
     destroyRhs = eRes.destroyRhs;
     colorMoves = eRes.colorMoves;
+    velocityMoves = eRes.velocityMoves;
   }
 
   const moveStmts: string[] = [];
@@ -1321,7 +1435,14 @@ function emitConditionalFlat(args: {
       // velocity registers EVERY tick per particle; the engine integrates
       // pos += vel per tick (emission.ts L166/L175-176). Manual `dt * 20`
       // position integration is retired (frame-rate dependent, wrong scale).
-      moveStmts.push(`velocity.${axis} = cb_v${axis}`);
+      // v1.3.5: axes whose final RHS reads particle fields bypass the cb_v*
+      // layer (update is emitter-level) and assign the field directly.
+      const direct = velocityMoves.get(axis);
+      moveStmts.push(
+        direct !== undefined
+          ? `velocity.${axis} = ${direct}`
+          : `velocity.${axis} = cb_v${axis}`,
+      );
     }
   } else if (!(args.sp[0] === 0 && args.sp[1] === 0 && args.sp[2] === 0)) {
     // Static speed3 (no speedExpression): inline constant velocity per axis
@@ -1350,6 +1471,14 @@ function emitConditionalFlat(args: {
   const colorHex = aByte === 255 ? rgbHex : rgbHex + hexByte(aByte);
   parts.push(`look texture ${args.particle} color ${colorHex} glow false`);
   if (args.lifeClause !== null) parts.push(args.lifeClause);
+  // One-shot burst semantics (spec §7.3): MOD generates the WHOLE matching
+  // surface the instant the command runs, so the emitter must not trickle at
+  // the default rate (8 seeds/tick → a 337k-cell grid needs 42k ticks, far
+  // beyond any preview/validation window and visually useless). pd doc pair
+  // `rate all max all` = "set both to the sample count" (particle-commands.md
+  // L261, command-v2-design.md L414): the full seed set is attempted every
+  // tick from t=0 and the burst completes in ceil(G / limit) ticks.
+  parts.push('rate all max all');
   parts.push('burst instanced'); // MUST be last (§flat grammar: burst finishes input).
 
   return { kind: 'emit', lines: [parts.join(' ')], commands: 1 };
@@ -1384,7 +1513,14 @@ function emitConditional(
   const [rx, ry, rz] = unit.range;
   const grid = (r: number, step: number) => {
     const n = 2 * Math.max(0, Math.floor(Math.abs(r) / step + 1e-9)) + 1;
-    return { n, from: -r, to: -r + (n - 1) * step };
+    // Snap aligned-endpoint arithmetic: -0.6 + 12*0.1 lands on
+    // 0.6000000000000002 in binary float; emit the intended 0.6 (cosmetic,
+    // 1e-12 tolerance is far below the step quantum 0.1).
+    const snap = (v: number) => {
+      const s = Math.round(v * 1e12) / 1e12;
+      return s === 0 ? 0 : s;
+    };
+    return { n, from: snap(-r), to: snap(-r + (n - 1) * step) };
   };
   const gx = grid(rx, unit.step);
   const gy = grid(ry, unit.step);
@@ -1416,23 +1552,31 @@ function emitConditional(
 
   // Predicate: parse once; the reference set + motion state decide Form A
   // eligibility (§7.3 L403-406).
-  const predProgram = parseExpression(unit.predicate);
+  // v1.3.5: bare `null` predicate = MOD full-point semantics (wiki examples:
+  // 「null 表达式 = 全点生成」). Translating the identifier `null` as const 0
+  // would emit `where (0 != 0)` — culling EVERY point, inverting the
+  // semantics — so the culling clause is omitted entirely instead.
+  const predAll = unit.predicate.trim().toLowerCase() === 'null';
   let predAst: Expr | null = null;
-  for (const stmt of predProgram) {
-    if (stmt.k === 'expr') predAst = stmt.e;
-  }
-  if (predAst === null) {
-    pushDiag(
-      diags,
-      lineNo,
-      DIAG.EXPR_PARSE,
-      'warning',
-      'predicate contains no expression; command skipped',
-    );
-    return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
+  let predProgram: Program = [];
+  if (!predAll) {
+    predProgram = parseExpression(unit.predicate);
+    for (const stmt of predProgram) {
+      if (stmt.k === 'expr') predAst = stmt.e;
+    }
+    if (predAst === null) {
+      pushDiag(
+        diags,
+        lineNo,
+        DIAG.EXPR_PARSE,
+        'warning',
+        'predicate contains no expression; command skipped',
+      );
+      return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
+    }
   }
   const predIds = new Set<string>();
-  collectIds(predAst, predIds);
+  if (predAst !== null) collectIds(predAst, predIds);
   const sp: [number, number, number] = unit.speed ?? [0, 0, 0];
   const formA =
     !hasE &&
@@ -1441,7 +1585,7 @@ function emitConditional(
     sp[2] === 0 &&
     !predIds.has('t') &&
     !predIds.has('time') &&
-    !hasRandom(predAst) &&
+    (predAst === null || !hasRandom(predAst)) &&
     cells <= COMPOSE_CELLS_MAX;
 
   // Predicate read environment (spec §7.3 L395-401 + §6.2 static table):
@@ -1489,22 +1633,25 @@ function emitConditional(
     predReads.set(f, '0');
   }
   const predCtx = makeCtx(predReads, lineNo, once, diags, opts, randomState);
-  let predSrc: string | null = null;
-  for (const stmt of predProgram) {
-    if (stmt.k === 'expr') predSrc = translateExpr(stmt.e, predCtx);
+  let PRED: string | null = null;
+  if (predAst !== null) {
+    let predSrc: string | null = null;
+    for (const stmt of predProgram) {
+      if (stmt.k === 'expr') predSrc = translateExpr(stmt.e, predCtx);
+    }
+    if (predSrc === null) {
+      // Unreachable after the predAst check above; keeps the type narrowing.
+      pushDiag(
+        diags,
+        lineNo,
+        DIAG.EXPR_PARSE,
+        'warning',
+        'predicate contains no expression; command skipped',
+      );
+      return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
+    }
+    PRED = predicateSource(predAst, predSrc);
   }
-  if (predSrc === null) {
-    // Unreachable after the predAst check above; keeps the type narrowing.
-    pushDiag(
-      diags,
-      lineNo,
-      DIAG.EXPR_PARSE,
-      'warning',
-      'predicate has no expression; command skipped',
-    );
-    return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
-  }
-  const PRED = predicateSource(predAst, predSrc);
 
   const name = `cb_cond_${lineNo}`;
   const gridFrom = `${fmt(gx.from)} ${fmt(gy.from)} ${fmt(gz.from)}`;
@@ -1513,10 +1660,12 @@ function emitConditional(
 
   if (formA) {
     // Form A — native compose `where` culling (spec §7.3 template L407-416).
+    // v1.3.5: `null` predicate → no culling clause at all (full point set).
+    const whereClause = PRED === null ? '' : ` where (${PRED})`;
     const look = lookBody(particle, unit.color ?? [1, 1, 1, 1]);
     const block: string[] = [
       `pdraw particle compose ${name} at ${unit.posTokens[0]} ${unit.posTokens[1]} ${unit.posTokens[2]} {`,
-      `  draw grid from ${gridFrom} to ${gridTo} step ${fmt(unit.step)} where (${PRED}) render points {`,
+      `  draw grid from ${gridFrom} to ${gridTo} step ${fmt(unit.step)}${whereClause} render points {`,
       `    look { ${look.join('; ')} }`,
       `  }`,
     ];

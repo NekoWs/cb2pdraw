@@ -337,9 +337,58 @@ describe('conditional family emission', () => {
     expect(flat!).toContain('velocity.y = cb_vy;');
     expect(flat!).toContain('velocity.z = cb_vz');
     expect(flat).toContain('life 60');
+    // v1.3.5: one-shot burst semantics — the whole matching surface generates
+    // the instant the command runs (MOD parity); pd doc pair `rate all max
+    // all` (particle-commands.md L261) instead of the 8/tick default trickle.
+    expect(flat).toContain('rate all max all burst instanced');
     // Flat look is a bare key-value section: static hex color, glow false.
     expect(flat).toContain('look texture particle:minecraft:blaze color #ffffff glow false');
     expectGrammarSweep(r.output);
+  });
+
+  it('speedExpression reading dx/dz binds initial.pos.* and routes direct to move (v1.3.5)', () => {
+    // Sombrero-ripple shape: the velocity RHS reads per-particle dx/dz (edge
+    // displacement). update { } is EMITTER-level and may not read particle
+    // fields (pd command-v2-design.md §4.3), so particle-reading axes bypass
+    // the cb_v* layer entirely: the engine velocity register takes the folded
+    // RHS directly inside move { } (§7.3 routing rule).
+    const r = transpileDetailed(
+      '/particleex conditional end_rod 0 0 0 1 0.95 0.89 1 0 0 0 2 0.3 2 "abs(y)<0.1" 0.2 20 "vy=0.1*sqrt(dx^2+dz^2)" 1',
+    );
+    const flat = r.output.split('\n').find((l) => l.startsWith('pdraw particle emitter cb_cond_1'));
+    expect(flat).toBeDefined();
+    expect(flat!).toContain('velocity.y = ');
+    expect(flat!).toContain('initial.pos.x'); // dx → initial.pos.x
+    expect(flat!).toContain('initial.pos.z'); // dz → initial.pos.z
+    // No cb_vy store: the particle-reading axis never rides update { }.
+    expect(flat).not.toMatch(/update \{[^}]*\bcb_vy\s*=/);
+    // Pure-constant axes keep the cb_v* indirection.
+    expect(flat).toContain('velocity.x = cb_vx');
+    expect(flat).toContain('velocity.z = cb_vz');
+    expectGrammarSweep(r.output);
+  });
+
+  it('bare null predicate emits the FULL point set — no culling clause (v1.3.5)', () => {
+    // MOD/wiki semantics: `null` predicate = 全点生成. Translating the
+    // identifier `null` as const 0 used to emit `where (0 != 0)`, culling
+    // every point (semantics inversion). v1.3.5 omits the clause instead.
+    const rA = transpileDetailed(
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 4 4 4 null 0.5',
+    );
+    expect(rA.commandCount).toBe(1);
+    expect(rA.output).toContain('draw grid from -4 -4 -4 to 4 4 4 step 0.5 render points {');
+    expect(rA.output).not.toMatch(/\bwhere\b/);
+    expect(rA.diagnostics.map((d) => d.code)).not.toContain('W-UNKNOWN-ID');
+    // Same under motion → Form B flat emitter without a `filter` section.
+    const rB = transpileDetailed(
+      '/particleex conditional end_rod 0 0 0 1 1 1 1 0 0 0 2 0.5 2 null 0.5 10 "vy=0.1" 1',
+    );
+    const flat = rB.output.split('\n').find((l) => l.startsWith('pdraw particle emitter cb_cond_1'));
+    expect(flat).toBeDefined();
+    expect(flat).not.toContain('filter');
+    expect(flat).toContain('sample grid from -2 -0.5 -2 to 2 0.5 2 step 0.5');
+    expectGrammarSweep(rA.output);
+    expectGrammarSweep(rB.output);
   });
 
   it('E color writes ride move-block member assignments; look keeps static hex (Form B)', () => {

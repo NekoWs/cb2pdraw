@@ -67,4 +67,9 @@ export const DIAG = {
   OPTIMIZED_RESERVED: 'I-OPTIMIZED-RESERVED',
   /** Reserved for retired/deprecated MOD subcommand handling (spec §11 note); currently unused. */
   RETIRE: 'I-RETIRE',
+  /** Flat speedExpression user-local variable assigned from particle-stage
+   *  fields (x/y/z, dx/dy/dz, dis/s1/s2, age/life/progress): emitter `update { }`
+   *  evaluates once per tick, not per particle, so the value is approximated
+   *  to constant 0 (spec §7.3 / pd command-v2-design §4.3 stage rules). */
+  PARTICLE_STATE: 'W-PARTICLE-STATE',
 } as const;

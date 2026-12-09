@@ -1,6 +1,17 @@
 # cb2pdraw → `/pdraw` 代码生成规格（唯一真相文档）
 
-> 状态：v1.3.4（v1.3.4：**运动模型修正**——胶片条实测证明旧速度链全静态：`initialPosition` 在 init
+> 状态：v1.3.5（v1.3.5：**词法/爆发/路由/null 修正**——① §1.3 输入词法：单字符 `&`/`|` 映射为
+> 逻辑与/或 token（`translateExpr` 输出 `&&`/`||`）——MOD 表达式惯用单 `&` 连接谓词
+> （如 `'(abs(y-…)<0.05)&(sqrt(x^2+z^2)<8)'`），旧词法将其当未知标识符硬错；② 形态 B 模板恒定
+> `rate all max all burst instanced`——pd 文档权威的一次性爆发写法（`doc/particle-commands.md` L261），
+> 旧默认 `rate 8`/tick 使 337k 格需 42k tick 才发完（超 `MAX_SIMULATION_TICKS=400`）→ 渲染空屏，
+> 实证 20,069 存活粒子 + 双帧演化；③ 速度路由规则（§7.3）：speedExpression 折叠 RHS 读取粒子
+> token（`dx/dy/dz/x/y/z` 等）的轴绕过 `cb_v*`，`move` 直写折叠 RHS——`update { }` 为发射器级
+> 作用域禁止粒子字段（pd `doc/command-v2-design.md` §4.3）；④ **null 谓词 = 全点生成**（MOD 语义，
+> wiki examples「null 表达式 = 全点生成」）：旧版把 `null` 译成未知标识符→常量 0→`where (0 != 0)`
+> 剔除全部点（语义反转）；v1.3.5 跳过解析、 omit 剔除子句（形态 A 无 `where`、形态 B 无 `filter`），
+> 不再发 `W-UNKNOWN-ID`；⑤ 网格端点 FP snap（`4 4 4`→`-4..4` 消除浮点尾差）。
+> v1.3.4：**运动模型修正**——胶片条实测证明旧速度链全静态：`initialPosition` 在 init
 > 写入之后才捕获（Kotlin `RecipeRuntime` L530），`(pos - initial.pos)` 出生瞬时恒 0；且 `dt` 为常量 1.0
 > （`RecipeExpressions.kt` L355/L369，非时间增量）、frame 相位按渲染帧求值——旧模板
 > `pos.<a> = pos.<a> + cb_v* * dt * 20` 帧率相关且量纲错误。**块版发射器没有 velocity 写通道**
@@ -321,7 +332,7 @@ conditional 家族 → flat `update`，§7.3 形态 B，**作用域更窄**，�
 | `initial` | 裸 `initial` → 绑定 `initial.pos`（vec3 读） | — |
 | `dx,dy,dz,ddis,ds1,ds2,cx,cy,cz` | 首 tick 常量偏移（=生成时偏移，通常 0） | 只记录 |
 | `cr,cg,cb,alpha` | 当前渲染色：若本表达式写过该键→内联；否则 frame 端 `color` 直读 | tick 内合成最终写；frame 端 `color = rgb(...)`/`color.a = ...` |
-| `vx,vy,vz` | 块版读=`cb_v*` **state 变量**（更新前值，并行赋值语义；块版无 velocity 写通道，寄存器概念退役）；形态 B 读=`cb_v*` 变量（§7.3） | 两形态同：写 `cb_v*` state 变量（每键**最后一次写入**生效，读取处与积分行内联复制折叠 RHS）；形态 B `move` 每 tick 复制到引擎速度寄存器 |
+| `vx,vy,vz` | 块版读=`cb_v*` **state 变量**（更新前值，并行赋值语义；块版无 velocity 写通道，寄存器概念退役）；形态 B 读=`cb_v*` 变量（RHS 含粒子 token 的轴例外→折叠 RHS 直写 `move`，v1.3.5 路由规则，§7.3） | 两形态同：写 `cb_v*` state 变量（每键**最后一次写入**生效，读取处与积分行内联复制折叠 RHS）；形态 B `move` 每 tick 复制到引擎速度寄存器（粒子 token 轴直写折叠 RHS） |
 | `destroy` | — | frame `scale = (<expr> != 0) ? 0 : 1;` + `W-DESTROY`（近似：不可见而非移除） |
 | `age,life` | 引擎输入 | 只读 |
 
@@ -467,7 +478,7 @@ pdraw particle compose cb_cond_<N> at <POS> { \
 
 **形态 B —— flat 单行发射器 + `filter`（有任何运动，或谓词非 where-legal）**：
 ```
-pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] velocity.x = cb_vx; velocity.y = cb_vy; velocity.z = cb_vz; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow false [life <L>] burst instanced
+pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译，仅纯量 RHS 写 cb_v*>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] velocity.<a> = cb_v<a>（纯量 RHS 轴）或 = <含粒子 token 的折叠 RHS 直写>（v1.3.5 路由规则）; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow false [life <L>] rate all max all burst instanced
 ```
 （flat 语法核验——v1.3.2 实证修正：`src/command/emitter.ts` section 分派 L89-97、`filter` 的公式
 **必须带引号**（`filter "<expr>"`，readFormula 按带引号字符串读取；裸括号公式会报 `issue.formula`，
@@ -483,6 +494,15 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 （`appearance.ts` L158-159 `colorFormula`）——公式语言 `rgb()`/α 语义未核验，v1.3.2 不采用；
 `burst <mode>` 调 `input.finish()` L287-296 → **必须是最后一个 section**；flat `life <N>` 裸整数、
 0 非法 L184-187。）
+- **一次性爆发语义（v1.3.5）**：模板恒定输出 `rate all max all burst instanced`
+  （`rate all`/`max all` 在 `burst` **之前**——`readEmitterMode` 在 `burst` 后即时消费 mode
+  token，`... burst rate all instanced` 会令 `instanced` 悬空硬错，探针实证）。pd 文档权威定义：
+  「`burst` 遍历一轮采样，可以跨多刻。用 `rate all max all` 按采样数设置这两个值」
+  （`doc/particle-commands.md` L261；`doc/command-v2-design.md` L414；官方例 L215/229/239 同型）。
+  MOD `/particleex` 命令执行瞬间生成全部匹配点，默认 `rate 8`/tick 的涓流（337k 格需 42k tick，
+  远超预览/校验窗口）违背该语义且导致 ParticleViewer 渲染空屏；`rate all max all` 使种子集
+  每 tick 全量尝试、burst 在 ceil(G/limit) tick 内完成。实证：337k 格 Sombrero 波纹
+  （20,069 存活粒子/65,536 上限）validate ok + 双帧渲染随时间演化。
 - **单物理行**：ParticleViewer 的 mcfunction 读取器把 ` \` 续行拼接为一条逻辑命令；单行命令
   无需续行。golden 语法测试对该形态按正则精确豁免（以 `pdraw particle emitter` 开头、
   `burst <mode>` 结尾的单行）。
@@ -510,6 +530,27 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
   - E 读取 update 作用域外标识符（`x,y,z,dis,s1,s2,dx..cz,age,life,progress,initial,color`
     等）→ 编译期常量 `0` + `W-UNKNOWN-ID`（作用域缺失回退，§8；发射器级 `cb_mt` 时间线
     ≡ MOD 每粒子 `moveT`，因 burst 同 tick 生成全部粒子）。
+- **速度路由规则（v1.3.5）**：按轴检查 speedExpression 该键**折叠后最终 RHS**是否读取
+  粒子 token（正则 `initial\.pos|particle\.|pos\.[xyz]`）。读取 → 该轴绕过 `cb_v*` 层，
+  `move { velocity.<a> = <折叠 RHS 直写>; }`（`dx/dy/dz` 绑定 `initial.pos.*`、`x/y/z` 绑定
+  `pos.*`、`particle.*` 周期量绑定 `particle.*`，§6.2 绑定表），update 内**无**该轴 `cb_v<a> =`
+  行——依据 pd `doc/command-v2-design.md` §4.3：`update { }` 为发射器级单遍求值，作用域仅
+  声明变量 + `time.*`，**禁止**读粒子字段；粒子级阶段（`move`/`both` 等）才见 `pos.*`/
+  `initial.pos.*`/`particle.*`。纯量 RHS 轴维持 `cb_v<a>` 变量 + `update` 写入 + `move` 复制。
+  用户局部变量 RHS 含粒子 token → 种子 `0` + `W-PARTICLE-STATE`（每名字去重一次；
+  `update` 作用域无粒子输入，直写会硬错）。实证：Sombrero 行 `vy=0.5*exp(...(sqrt(dx²+dz²)
+  −0.06·t−0.03)...)` → `velocity.y` 直写 `initial.pos.x/z` 表达式，validate ok，双帧渲染
+  波纹随时间演化。
+- **null 谓词 = 全点生成（v1.3.5）**：谓词实参为裸 `null`（大小写不敏感、允许首尾空白）时
+  MOD 语义 = 无条件生成全部网格点（ColorblockViewer wiki `examples.md` 实心方块例注
+  「null 表达式 = 全点生成」）。旧实现把 `null` 当未知标识符 → 常量 `0` + `W-UNKNOWN-ID` →
+  形态 A `where (0 != 0)` / 形态 B `filter "(0 != 0)"` 剔除**全部**点——语义反转（该剔除
+  恰与全点生成相反）。修正：codegen 在 `parseExpression` **之前**检测字面 `null`，跳过
+  谓词解析与 `collectIds`/`hasRandom`（恒静态、恒全点 → 其余资格判定不变）；形态 A 的
+  `draw grid ... where (...)` 省略 `where` 子句（compose `where` 本就可选），形态 B 省略
+  `filter` section（emitter section 表中 `filter` 可选）；两种形态均不再发 `W-UNKNOWN-ID`。
+  实证：wiki 实心方块模板（`conditional minecraft:flame 0 0 0 ... 4 4 4 null 0.5`）由
+  全点剔除 → 完整 9³ 网格发射；批量 validate `expandedPoints` 1196 → 6109、`ok:true`。
 - **destroy 写入**：`move { scale = (<destroy'> != 0) ? 0 : 1; }` + `W-DESTROY`（近似同 §7.4）。
 - life/age 规则同 §7.5（flat/compose 用裸 `life <N>`，无 `ticks`）。
 - 引擎硬上限：采样数 > 2,147,483,647 引擎拒绝（`G > 1e7` 已先拒，正常不可达）。

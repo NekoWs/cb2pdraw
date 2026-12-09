@@ -94,6 +94,15 @@ export function lexExpression(src: string): Tok[] {
       i++;
       continue;
     }
+    // MOD boolean predicates join with a single `&` / `|` between
+    // comparisons (e.g. `(p<0.05)&(q<8)`). They stay distinct from the
+    // `&&`/`||` tokens (own precedence levels) and are remapped to
+    // logical ops in constant eval and in translation.
+    if (ch === '&' || ch === '|') {
+      toks.push({ t: 'op', v: ch });
+      i++;
+      continue;
+    }
     throw new ExprParseError(`unexpected character '${ch}' at offset ${i}`);
   }
   toks.push({ t: 'eof', v: '' });

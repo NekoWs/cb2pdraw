@@ -79,6 +79,19 @@ describe('lexExpression', () => {
     expect(ops).toEqual(['<=', '&&', '||']);
   });
 
+  it('lexes single-character & and | as logical operators (v1.3.5)', () => {
+    // MOD culs keep cb syntax accepts single `&`/`|` as logical and/or —
+    // e.g. the sombrero ripple predicate `(…<0.05)&(sqrt(…)<8)`. Before
+    // v1.3.5 the fallback operator class dropped bare & / | silently.
+    const toks = lexExpression('a&b|c');
+    expect(toks.map((t) => t.t)).toEqual(['id', 'op', 'id', 'op', 'id', 'eof']);
+    expect(toks.map((t) => t.v)).toContain('&');
+    expect(toks.map((t) => t.v)).toContain('|');
+    // && / || still lex as single tokens, and mixed usage stays unambiguous.
+    expect(lexExpression('a&&b').filter((t) => t.t === 'op').map((t) => t.v)).toEqual(['&&']);
+    expect(parseExpression('a&b').length).toBe(1); // parses, no lexer drop
+  });
+
   it('lexes ^ as an operator token (power, sticky-regex safe)', () => {
     const toks = lexExpression('2^3');
     expect(toks.map((t) => t.t)).toEqual(['num', 'op', 'num', 'eof']);
@@ -336,9 +349,10 @@ describe('translateExpr', () => {
     expect(tr('2 ^ 3').out).toBe('pow(2, 3)');
     expect(tr('1 || 2').out).toBe('(1 || 2)');
     expect(tr('1 && 2').out).toBe('(1 && 2)');
-    // single & and | are not lexer operators (OPS_SHORT/OPS_LONG)
-    expect(() => lexExpression('1 | 2')).toThrow(ExprParseError);
-    expect(() => lexExpression('1 & 2')).toThrow(ExprParseError);
+    // v1.3.5: single & / | ARE lexer operators (cb-syntax predicates like
+    // `(r<8)&(y<0.05)` use them); translate to the canonical && / || forms.
+    expect(tr('1 | 2').out).toBe('(1 || 2)');
+    expect(tr('1 & 2').out).toBe('(1 && 2)');
   });
 
   it('respects precedence when parenthesizing', () => {

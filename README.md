@@ -5,7 +5,7 @@ Standalone TypeScript transpiler from legacy particle MOD command lines
 `/particlex` hyphenated families) to [ParticleDrawing](https://github.com/lxsgaming/VulcanCalibrator)
 `/pdraw` mcfunction command blocks.
 
-- **Spec-first**: `docs/pdraw-target-spec.md` (v1.3.2) is the source of truth.
+- **Spec-first**: `docs/pdraw-target-spec.md` (v1.3.5) is the source of truth.
   Any codegen text change goes through a spec edit + version bump + golden
   revalidation (spec §12). Diagnostic codes are stable and append-only.
 - **Deterministic**: fixed default seed `20240613`; the same input always
@@ -32,7 +32,7 @@ src/
   web/             browser workbench — pure logic in lib/, DOM wiring in
                    main.ts, theme in styles.css, Vite entry index.html
 docs/
-  pdraw-target-spec.md   the normative spec (v1.3.2)
+  pdraw-target-spec.md   the normative spec (v1.3.5)
 fixtures/
   sample.mcfunction      57-line fixture exercising every diagnostic path
 tests/                   Vitest suites (parser, expressions, codegen,
