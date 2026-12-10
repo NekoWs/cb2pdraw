@@ -11,12 +11,14 @@ import {
   RECORD_ONLY_FIELDS,
   VELOCITY_FIELDS,
   collectIds,
+  collectReadIds,
   evalConst,
   flattenValues,
   hasRandom,
   lexExpression,
   normalizeTuples,
   parseExpression,
+  scanWriteReadOrder,
   simplifyExpr,
   translateExpr,
   type Expr,
@@ -461,5 +463,77 @@ describe('simplifyExpr', () => {
     // 2^2 -> (2*2) (the ^=2 rule), but 2*3 stays 2*3 (no numeric folding).
     expect(sim('2^2')).toBe('(2 * 2)');
     expect(sim('2 * 3')).toBe('(2 * 3)');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// collectReadIds + scanWriteReadOrder (Bug 2 pre-bind detection; benchmarks
+// §6). read-only id collection (call names excluded) and first-write /
+// first-read statement indices. Assignment targets contribute to firstWrite
+// ONLY — a pure-write target must stay out of everRead so dead-state
+// elimination can prune it (counting targets as reads would make every
+// target "read" itself at its own write index and defeat the pre-bind test).
+// ---------------------------------------------------------------------------
+
+describe('collectReadIds', () => {
+  it('collects identifier reads but never call names', () => {
+    const out = new Set<string>();
+    collectReadIds(firstExpr('sin(x) + y * 2'), out);
+    expect([...out].sort()).toEqual(['x', 'y']);
+  });
+
+  it('recurses through unary, binary, ternary, call args and tuples', () => {
+    const out = new Set<string>();
+    collectReadIds(firstExpr('-a + (b > c ? d : e) + max(f, g) + (h, i)'), out);
+    expect([...out].sort()).toEqual(['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i']);
+  });
+
+  it('collects nothing from pure literals', () => {
+    const out = new Set<string>();
+    collectReadIds(firstExpr('1.5 + 2'), out);
+    expect(out.size).toBe(0);
+  });
+});
+
+describe('scanWriteReadOrder', () => {
+  it('records first-write and first-read statement indices per name', () => {
+    // stmt0: q = x * i   -> writes q, reads x,i
+    // stmt1: i = 0.1     -> writes i; i already read at stmt0
+    const scan = scanWriteReadOrder(parseExpression('q = x * i; i = 0.1'));
+    expect(scan.firstWrite.get('q')).toBe(0);
+    expect(scan.firstWrite.get('i')).toBe(1);
+    expect(scan.firstRead.get('i')).toBe(0);
+    expect(scan.firstRead.has('q')).toBe(false);
+    expect(scan.everRead.has('i')).toBe(true);
+    expect(scan.everRead.has('q')).toBe(false);
+  });
+
+  it('a pure-write target is not in everRead (DCE-prunable)', () => {
+    const scan = scanWriteReadOrder(parseExpression('dead = 5'));
+    expect(scan.firstWrite.get('dead')).toBe(0);
+    expect(scan.firstRead.has('dead')).toBe(false);
+    expect(scan.everRead.has('dead')).toBe(false);
+  });
+
+  it('read-after-write yields firstRead > firstWrite (not pre-bound)', () => {
+    const scan = scanWriteReadOrder(parseExpression('k = 3; v = k * 2'));
+    expect(scan.firstWrite.get('k')).toBe(0);
+    expect(scan.firstRead.get('k')).toBe(1);
+    expect(scan.everRead.has('k')).toBe(true);
+  });
+
+  it('tuple targets each record their own first write', () => {
+    const scan = scanWriteReadOrder(parseExpression('(vx,vy,vz) = (x*i, y*i, z*i)'));
+    expect(scan.firstWrite.get('vx')).toBe(0);
+    expect(scan.firstWrite.get('vy')).toBe(0);
+    expect(scan.firstWrite.get('vz')).toBe(0);
+    expect(scan.firstRead.get('i')).toBe(0); // i read before its (absent) write
+  });
+
+  it('a null program scans to empty maps', () => {
+    const scan = scanWriteReadOrder(null);
+    expect(scan.firstWrite.size).toBe(0);
+    expect(scan.firstRead.size).toBe(0);
+    expect(scan.everRead.size).toBe(0);
   });
 });

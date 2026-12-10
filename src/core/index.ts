@@ -39,10 +39,10 @@ export function transpileDetailed(
   if (mode === 'optimized') {
     diags.push({
       line: 0,
-      code: DIAG.OPTIMIZED_RESERVED,
+      code: DIAG.OPTIMIZED_MODE,
       severity: 'info',
       message:
-        "mode 'optimized': benchmark optimizations active — algebraic simplification, dead-state/CSE elimination, and surface dimension reduction where provably safe",
+        "mode 'optimized': benchmark optimizations active — algebraic simplification, dead-state elimination, bare-alias namespace migration (sample./particle. fields), and surface-cut boundary clipping",
     });
   }
 

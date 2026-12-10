@@ -562,24 +562,29 @@ describe('optimized mode', () => {
     const src = '/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10';
     const faithful = transpileDetailed(src);
     const optimized = transpileDetailed(src, { mode: 'optimized' });
-    // faithful mode emits no reserved diagnostic; optimized does (line 0, info).
-    expect(faithful.diagnostics.some((d) => d.code === DIAG.OPTIMIZED_RESERVED)).toBe(false);
+    // faithful mode emits no mode diagnostic; optimized does (line 0, info).
+    expect(faithful.diagnostics.some((d) => d.code === DIAG.OPTIMIZED_MODE)).toBe(false);
     const opt = optimized.diagnostics[0]!;
     expect(opt.line).toBe(0);
-    expect(opt.code).toBe(DIAG.OPTIMIZED_RESERVED);
+    expect(opt.code).toBe(DIAG.OPTIMIZED_MODE);
     expect(opt.severity).toBe('info');
     expect(opt.message).toBe(
       "mode 'optimized': benchmark optimizations active — algebraic simplification, " +
-        'dead-state/CSE elimination, and surface dimension reduction where provably safe',
+        'dead-state elimination, bare-alias namespace migration (sample./particle. fields), ' +
+        'and surface-cut boundary clipping',
     );
     // A `normal` emitter has no surface to reduce: bodies match byte-for-byte.
     expect(stripHeader(optimized.output)).toBe(stripHeader(faithful.output));
   });
 
-  it('reduces a thin explicit surface to a 2D grid + exact birth pos (Form B)', () => {
+  it('reduces a thin explicit surface to a 2D grid + exact birth pos + boundary clip (Form B)', () => {
     // abs(y - f(x,z)) < eps with eps <= step*0.55 and f axis-free, plus motion
     // (Form B). faithful keeps the brute-force 3D grid; optimized collapses the
-    // surface axis (y) to radius 0 and emits the exact birth position via spawn.
+    // surface axis (y) to radius 0, emits the exact birth position via spawn,
+    // and (Bug 1) splices the vacuous abs-conjunct out of the filter predicate,
+    // replacing it with a boundary clip f ∈ [from, to] over the ORIGINAL axis
+    // range — otherwise the spawn write makes every sampled column pass and
+    // particle["wave crests"] outside the original grid would survive.
     const src =
       "/particleex conditional minecraft:end_rod 0 0 0 1 1 1 1 0 0 0 4 0.5 4 " +
       "'(abs(y-(0.25*x*x))<0.05)' 0.1 20 'vy=0.1' 1 null";
@@ -593,11 +598,195 @@ describe('optimized mode', () => {
     expect(faithful.diagnostics.map((d) => d.code)).toContain(DIAG.GRIDBIG);
     // optimized: surface axis collapsed to radius 0 → 2D grid + birth pos via CSE let.
     expect(oFlat).toContain('sample grid from -4 0 -4 to 4 0 4 step 0.1');
-    expect(oFlat).toContain('let { cb_c1 = (0.25 * pos.x) }');
+    expect(oFlat).toContain('let { cb_c1 = (0.25 * pos.x); cb_c2 = (cb_c1 * pos.x) }');
     expect(oFlat).toContain('spawn { pos.y = cb_c1 * pos.x }');
+    // Bug 1: the filter predicate carries the boundary clip over the original
+    // y range [-0.5, 0.5] (grid(0.5, 0.1) → from=-0.5, to=0.5 — inclusive, so
+    // wave crests at f=±0.5 survive), never the vacuous abs(...) conjunct.
+    expect(oFlat).toContain('filter "((cb_c2 >= -0.5) && (cb_c2 <= 0.5)) != 0"');
+    expect(oFlat).not.toContain('abs(');
     // The reduced grid drops under the W-GRIDBIG threshold (72,291 → 6,561 cells).
     expect(optimized.diagnostics.map((d) => d.code)).not.toContain(DIAG.GRIDBIG);
     expectGrammarSweep(optimized.output);
+  });
+
+  it('splices the clip at the abs conjunct even when extra conditions guard the spine (Bug 1)', () => {
+    // Two-conjunct spine: the box condition (y*y<4) survives untouched and the
+    // boundary clip replaces ONLY the abs-cut leaf (leaf-counting DFS over the
+    // &&/& spine), then the whole predicate translates through the flat read
+    // binds (y → pos.y) with the CSE lift shared against the spawn write.
+    const src =
+      "/particleex conditional minecraft:end_rod 0 0 0 1 1 1 1 0 0 0 4 0.5 4 " +
+      "'(y*y<4)&(abs(y-(0.25*x*x))<0.05)' 0.1 20 'vy=0.1' 1 null";
+    const r = transpileDetailed(src, { mode: 'optimized' });
+    const oFlat = r.output.split('\n').find((l) => l.startsWith('pdraw particle emitter'))!;
+    expect(oFlat).toContain(
+      'filter "(((pos.y * pos.y) < 4) && ((cb_c2 >= -0.5) && (cb_c2 <= 0.5))) != 0"',
+    );
+    expect(oFlat).toContain('spawn { pos.y = cb_c1 * pos.x }');
+    expect(oFlat).not.toContain('abs(');
+    expectGrammarSweep(r.output);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Bug 2 (variable pre-scan): a bare user variable whose FIRST read happens AT
+// or BEFORE its first write must bind to a seeded state slot in all three
+// translator chains — never to an engine-input passthrough (sample index)
+// that explodes velocity at runtime. Pure-read names (never written anywhere)
+// keep falling through to the namespace fallback / passthrough as before.
+// ---------------------------------------------------------------------------
+
+describe('Bug 2: variable pre-scan (all three chains)', () => {
+  /** Non-comment body lines (the mode-diagnostic header differs by mode). */
+  const body = (s: string): string =>
+    s.split('\n').filter((l) => !l.startsWith('#')).join('\n');
+
+  it('speed chain: an early read of i binds the seeded slot, not the passthrough', () => {
+    // The named reproduction (docs/pdraw-target-spec.md:29): the velocity
+    // expression reads i BEFORE the second statement writes it.
+    const src =
+      "/particleex polarparameter minecraft:end_rod ~ ~2 ~ 1 0.95 0.89 1 0 0 0 0 6.2832 " +
+      "'s1=t;s2=0;dis=2' 0.3 200 '(vx,vy,vz)=(x*i,y*i,z*i);i=0.1*sin(t/5)' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    for (const r of [faithful, optimized]) {
+      expect(r.output).toContain('cb_var_i_1 = 0;'); // seeded-0 slot in state
+      expect(r.output).toContain('cb_vx = (pos.x * cb_var_i_1);'); // slot read
+      expect(r.output).toContain('cb_var_i_1 = (0.1 * sin((particle.ageTicks / 5)));');
+      expect(r.output).not.toContain('pos.x * i);'); // no bare-i passthrough
+      expect(r.diagnostics.some((d) => d.code === DIAG.UNKNOWN_ID)).toBe(false);
+    }
+    // Nothing mode-gated fires for this body: faithful and optimized match.
+    expect(body(optimized.output)).toBe(body(faithful.output));
+  });
+
+  it('static chain: an early read of a user local binds the seeded slot', () => {
+    // paramExpr: `dis=q` reads q BEFORE `q=2` writes it.
+    const src =
+      "/particleex polarparameter minecraft:end_rod ~ ~2 ~ 1 0.95 0.89 1 0 0 0 0 6.2832 " +
+      "'dis=q;q=2;s1=t' 0.3 200 'vy=0.1' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    for (const r of [faithful, optimized]) {
+      expect(r.output).toContain('let cb_var_q_1 = 0;'); // init seed
+      expect(r.output).toContain('let cb_dis_1 = cb_var_q_1;'); // slot read
+      expect(r.diagnostics.some((d) => d.code === DIAG.UNKNOWN_ID)).toBe(false);
+    }
+    // The constant re-write `q=2`: optimized inlines it away, faithful keeps
+    // the value as the NEXT versioned `let` (constant folding is
+    // optimized-only). It must never reuse the seeded slot with a bare
+    // `init {}` reassignment — ParticleViewer's emitter-block grammar
+    // rejects bare non-visual assignments there (issue.output), and the
+    // seed already consumed version 1 (§6.1/§6.3 versioning).
+    expect(optimized.output).not.toContain('cb_var_q_1 = 2;');
+    expect(faithful.output).toContain('let cb_var_q_2 = 2;');
+    expect(faithful.output).not.toContain('cb_var_q_1 = 2;');
+  });
+
+  it('static chain: a non-constant re-write of a pre-bound target stays a versioned let in BOTH modes', () => {
+    // `dis=q` reads before the write; `q=i*2` cannot const-fold, so even the
+    // optimized emitter must not reuse the slot with a bare `init {}`
+    // assignment (ParticleViewer issue.output) — both modes allocate the
+    // next versioned let and the bodies stay identical.
+    const src =
+      "/particleex polarparameter minecraft:end_rod ~ ~2 ~ 1 0.95 0.89 1 0 0 0 0 6.2832 " +
+      "'dis=q;q=i*2;s1=t' 0.3 200 'vy=0.1' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    for (const r of [faithful, optimized]) {
+      expect(r.output).toContain('let cb_var_q_1 = 0;'); // seed keeps version 1
+      expect(r.output).toContain('let cb_dis_1 = cb_var_q_1;'); // slot read
+      expect(r.output).toContain('let cb_var_q_2 ='); // write takes version 2
+      expect(r.diagnostics.some((d) => d.code === DIAG.UNKNOWN_ID)).toBe(false);
+    }
+    expect(body(optimized.output)).toBe(body(faithful.output));
+  });
+
+  it('flat chain: an early read of a user local seeds + reassigns per tick', () => {
+    // speedExpr: `vy=x*q` reads q BEFORE `q=0.1` writes it.
+    const src =
+      "/particleex conditional minecraft:end_rod 0 0 0 1 1 1 1 0 0 0 2 2 2 " +
+      "'(x*x+y*y>1)&(x*x+y*y<4)' 0.5 10 'vy=x*q;q=0.1' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    for (const r of [faithful, optimized]) {
+      expect(r.output).toContain('with variable cb_var_q_1 0'); // flat seed
+      expect(r.output).toContain('update { cb_var_q_1 = 0.1 }'); // per-tick reassign
+      expect(r.output).toContain('move { velocity.y = pos.x * cb_var_q_1 }');
+    }
+    expect(body(optimized.output)).toBe(body(faithful.output));
+  });
+
+  it('flat chain: i/n/u keep their reads-map bindings (pre-scan skips them by design)', () => {
+    // The flat reads map intentionally binds i/n/u to '0' (the unwritten-field
+    // default), so the pre-scan `reads.has(target)` gate skips them: an early
+    // read of i yields 0 — bounded, never a passthrough — and the constant
+    // write `i=0.1` inlines for later reads without allocating state.
+    const src =
+      "/particleex conditional minecraft:end_rod 0 0 0 1 1 1 1 0 0 0 2 2 2 " +
+      "'(x*x+y*y>1)&(x*x+y*y<4)' 0.5 10 'vy=x*i;i=0.1' 1 null";
+    const oFlat = transpileDetailed(src, { mode: 'optimized' })
+      .output.split('\n')
+      .find((l) => l.startsWith('pdraw particle emitter'))!;
+    expect(oFlat).toContain('move { velocity.y = pos.x * 0 }');
+    expect(oFlat).not.toContain('cb_var_i');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Bug 3 (full optimization + namespace migration): bare aliases migrate to
+// per-particle/per-sample fields, cb_mt retires at integer speedStep, and
+// optimized mode additionally folds constant writes and eliminates dead
+// state. Namespace migration and the cb_mt retirement gate apply in BOTH
+// modes (faithful stays byte-identical everywhere else).
+// ---------------------------------------------------------------------------
+
+describe('Bug 3: namespace migration and optimized-mode eliminations', () => {
+  const POLAR =
+    "/particleex polarparameter minecraft:end_rod ~ ~2 ~ 1 0.95 0.89 1 0 0 0 0 6.2832 " +
+    "'s1=t;s2=0;dis=2' 0.3 200 ";
+
+  it('retires cb_mt at integer speedStep and migrates t to particle.ageTicks (both modes)', () => {
+    for (const mode of ['faithful', 'optimized'] as const) {
+      const step1 = transpileDetailed(POLAR + "'(vx,vy,vz)=(x*i,y*i,z*i);i=0.1*sin(t/5)' 1 null", {
+        mode,
+      });
+      expect(step1.output).toContain('particle.ageTicks'); // t → particle.ageTicks @step1
+      expect(step1.output).not.toContain('cb_mt'); // timer retired
+      const step2 = transpileDetailed(POLAR + "'(vx,vy,vz)=(x*i,y*i,z*i);i=0.1*sin(t/5)' 2 null", {
+        mode,
+      });
+      expect(step2.output).toContain('cb_mt = 0;'); // real timer kept at step 2
+      expect(step2.output).toContain('cb_var_i_1 = (0.1 * sin((cb_mt / 5)));');
+      expect(step2.output).toContain('cb_mt = cb_mt + 2;');
+      expect(step2.output).not.toContain('particle.ageTicks');
+    }
+  });
+
+  it('migrates bare n/age aliases to sample./particle. fields in the speed chain (both modes)', () => {
+    const src = POLAR + "'vx=0.001*n;vy=0.01*age' 1 null";
+    for (const mode of ['faithful', 'optimized'] as const) {
+      const r = transpileDetailed(src, { mode });
+      expect(r.output).toContain('cb_vx = (0.001 * sample.count);');
+      expect(r.output).toContain('cb_vy = (0.01 * particle.ageTicks);');
+    }
+  });
+
+  it('optimized folds constant writes and prunes dead state; faithful keeps both', () => {
+    // `k=3` (constant, read AFTER the write) inlines in optimized; `deadq=9`
+    // is never read → dead-state elimination in optimized; faithful keeps the
+    // seeded slot + tick update for both.
+    const src = POLAR + "'k=3;vx=k*0.001;deadq=9' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    expect(optimized.output).toContain('cb_vx = (3 * 0.001);');
+    expect(optimized.output).not.toContain('cb_var_k_1');
+    expect(optimized.output).not.toContain('cb_var_deadq_1');
+    expect(faithful.output).toContain('cb_var_k_1 = 0;');
+    expect(faithful.output).toContain('cb_var_deadq_1 = 0;');
+    expect(faithful.output).toContain('cb_vx = (cb_var_k_1 * 0.001);');
+    expect(faithful.output).toContain('cb_var_deadq_1 = 9;');
   });
 });
 
@@ -671,14 +860,16 @@ describe('common subexpression elimination (CSE)', () => {
     expect(filterOf(flat).match(/pos\.x \* pos\.x/g)).toHaveLength(2);
   });
 
-  it('never lifts a nondeterministic sub-formula (rand stays inline in update)', () => {
-    // random() seeds an emitter-scoped rand((i)…) inside update{}; it is never
-    // promoted to a shared let (each tick's unique salt is computed inline).
+  it('never lifts a nondeterministic sub-formula (rand stays inline, in move)', () => {
+    // random() seeds an emitter-scoped rand((sample.index)…) — the salt carries
+    // a particle-stage token, so the velocity write routes to move{}
+    // (per-particle scope) instead of update{}; it is never promoted to a
+    // shared let (each particle's unique salt is computed inline).
     const src =
       '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 ' +
       '"(x*x+y*y>1)&(x*x+y*y<4)" 0.5 10 "vy=0.5+0.5*random()" 1';
     const flat = flatOf(src);
-    expect(flat).toMatch(/update \{[^}]*rand\(/); // rand emitted inline in update
+    expect(flat).toMatch(/move \{[^}]*rand\(/); // rand emitted inline in move
     expect(flat).not.toMatch(/let \{[^}]*rand\(/); // never lifted into a let
     expect(diagsOf(src).map((d) => d.code)).toContain('W-RANDOM');
   });

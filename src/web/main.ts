@@ -1,15 +1,32 @@
 /**
- * cb2pdraw workbench — DOM wiring only.
+ * cb2pdraw 工作台 — 仅负责 DOM 接线。
  *
- * Every piece of transpile/format/highlight logic lives in ./lib (pure,
- * testable, DOM-free); this file just glues the DOM to that library. All
- * dynamic text is inserted via textContent (never innerHTML), so copied
- * output is byte-identical to the transpiler result and untrusted input can
- * never inject markup.
+ * 所有转译/格式化/高亮逻辑都在 ./lib（纯函数、可测试、不碰 DOM）；
+ * ./lib/shell.ts 另外提供纯 UI 助手（种子解析、状态与徽章标签、行号计数）。
+ * 本文件只把 DOM 事件-glue-到这些库上。
+ *
+ * 界面语言为中文（见 index.html 的 lang="zh-CN"）。所有动态文本都通过
+ * textContent 插入（绝不使用 innerHTML），因此复制出的结果与转译器输出
+ * 逐字节一致，不可信输入也无法注入任何标记。
  */
 import { PRESETS, type Preset } from './lib/presets.js';
-import { compile, DEFAULT_SEED, type CompileOutcome, type CompileMode, type OutputFormat } from './lib/compile.js';
+import {
+  compile,
+  DEFAULT_SEED,
+  type CompileOutcome,
+  type CompileMode,
+  type OutputFormat,
+} from './lib/compile.js';
 import { highlightLine } from './lib/highlight.js';
+import {
+  badgeLabels,
+  commandCountLabel,
+  diagLabel,
+  gutterCount,
+  lineCountLabel,
+  parseSeed,
+  statusOf,
+} from './lib/shell.js';
 import type { Diagnostic } from '../core/index.js';
 
 const PARTICLE_VIEWER_URL = 'https://nekows.github.io/ParticleViewer/';
@@ -22,10 +39,19 @@ function el<T extends HTMLElement>(id: string): T {
   return node as T;
 }
 
+/* ------------------------------------------------------- element handles */
+
 const modeSelect = el<HTMLSelectElement>('mode-select');
-const seedInput = el<HTMLInputElement>('seed-input');
 const formatToggle = el<HTMLDivElement>('format-toggle');
 const presetRow = el<HTMLDivElement>('preset-row');
+
+const seedControl = el<HTMLDivElement>('seed-control');
+const seedBtn = el<HTMLButtonElement>('seed-btn');
+const seedPopover = el<HTMLDivElement>('seed-popover');
+const seedInput = el<HTMLInputElement>('seed-input');
+const seedValue = el<HTMLSpanElement>('seed-value');
+const seedReset = el<HTMLButtonElement>('seed-reset');
+const seedApply = el<HTMLButtonElement>('seed-apply');
 
 const importBtn = el<HTMLButtonElement>('import-btn');
 const clearBtn = el<HTMLButtonElement>('clear-btn');
@@ -41,6 +67,9 @@ const copyBtn = el<HTMLButtonElement>('copy-btn');
 const viewerBtn = el<HTMLButtonElement>('viewer-btn');
 const downloadBtn = el<HTMLButtonElement>('download-btn');
 const outputEl = el<HTMLPreElement>('output');
+const outputScroll = el<HTMLDivElement>('output-scroll');
+const outputGutter = el<HTMLDivElement>('output-gutter');
+const outputLineCounter = el<HTMLSpanElement>('output-line-counter');
 
 const badgeCommands = el<HTMLSpanElement>('badge-commands');
 const badgeErrors = el<HTMLSpanElement>('badge-errors');
@@ -65,41 +94,57 @@ function renderOutput(text: string): void {
     const placeholder = document.createElement('span');
     placeholder.className = 'output-placeholder';
     placeholder.textContent =
-      'Output appears here — type MOD commands on the left, drop a file, or load a preset.';
+      '输出将显示在这里 — 在左侧输入 MOD 指令、拖入文件，或点击上方示例。';
     outputEl.appendChild(placeholder);
-    return;
-  }
-  for (const line of text.split('\n')) {
-    const row = document.createElement('div');
-    row.className = 'out-line';
-    for (const seg of highlightLine(line)) {
-      const span = document.createElement('span');
-      span.className = `hl-${seg.cls}`;
-      span.textContent = seg.text;
-      row.appendChild(span);
+  } else {
+    for (const line of text.split('\n')) {
+      const row = document.createElement('div');
+      row.className = 'out-line';
+      for (const seg of highlightLine(line)) {
+        const span = document.createElement('span');
+        span.className = `hl-${seg.cls}`;
+        span.textContent = seg.text;
+        row.appendChild(span);
+      }
+      outputEl.appendChild(row);
     }
-    outputEl.appendChild(row);
   }
+  updateOutputGutter(text);
 }
 
-/* --------------------------------------------------------- diagnostics */
+function fillGutter(gutter: HTMLDivElement, count: number): void {
+  const frag = document.createDocumentFragment();
+  for (let i = 1; i <= count; i++) {
+    const row = document.createElement('div');
+    row.textContent = String(i);
+    frag.appendChild(row);
+  }
+  gutter.replaceChildren(frag);
+}
+
+function updateOutputGutter(text: string): void {
+  fillGutter(outputGutter, gutterCount(text));
+  syncOutputGutterScroll();
+}
+
+function syncOutputGutterScroll(): void {
+  outputGutter.scrollTop = outputScroll.scrollTop;
+}
+
+outputScroll.addEventListener('scroll', syncOutputGutterScroll);
+
+/* ------------------------------------------------- badges & diagnostics */
 
 function renderBadges(outcome: CompileOutcome, source: string): void {
-  badgeCommands.textContent = `${outcome.commandCount} commands`;
-  badgeErrors.textContent = `${outcome.errorCount} errors`;
+  const labels = badgeLabels(outcome.commandCount, outcome.errorCount, outcome.warningCount);
+  badgeCommands.textContent = labels.commands;
+  badgeErrors.textContent = labels.errors;
   badgeErrors.classList.toggle('bad', outcome.errorCount > 0);
-  badgeWarnings.textContent = `${outcome.warningCount} warnings`;
+  badgeWarnings.textContent = labels.warnings;
   badgeWarnings.classList.toggle('warny', outcome.warningCount > 0);
-  if (source.trim() === '') {
-    badgePass.textContent = 'STANDBY';
-    badgePass.className = 'badge badge-pass standby';
-  } else if (outcome.errorCount === 0) {
-    badgePass.textContent = 'PASS';
-    badgePass.className = 'badge badge-pass pass';
-  } else {
-    badgePass.textContent = 'FAIL';
-    badgePass.className = 'badge badge-pass fail';
-  }
+  const status = statusOf(source, outcome.errorCount, outcome.commandCount);
+  badgePass.textContent = status.label;
+  badgePass.className = `badge badge-pass ${status.key}`;
 }
 
 function renderDiagnostics(diagnostics: Diagnostic[]): void {
@@ -107,18 +152,18 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
   if (diagnostics.length === 0) {
     const li = document.createElement('li');
     li.className = 'diag-empty';
-    li.textContent = 'No diagnostics — output is clean.';
+    li.textContent = '无诊断信息 — 输出干净。';
     diagList.appendChild(li);
     return;
   }
   for (const d of diagnostics) {
     const li = document.createElement('li');
     li.className = 'diag-item';
-    li.title = 'Jump to the source line';
+    li.title = `跳转到源码第 ${d.line} 行`;
 
     const level = document.createElement('span');
     level.className = d.severity === 'warning' ? 'lvl warn' : 'lvl info';
-    level.textContent = d.severity === 'warning' ? 'WARN' : 'INFO';
+    level.textContent = diagLabel(d.severity);
 
     const code = document.createElement('span');
     code.className = 'code';
@@ -126,7 +171,7 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
 
     const line = document.createElement('span');
     line.className = 'line';
-    line.textContent = `Line ${d.line}`;
+    line.textContent = `第 ${d.line} 行`;
 
     const msg = document.createElement('span');
     msg.className = 'msg';
@@ -138,7 +183,7 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
   }
 }
 
-/* -------------------------------------------------------------- compile */
+/* --------------------------------------------------------------- compile */
 
 function runCompile(): void {
   const source = sourceEl.value;
@@ -147,8 +192,9 @@ function runCompile(): void {
   renderOutput(outcome.output);
   renderBadges(outcome, source);
   renderDiagnostics(outcome.diagnostics);
-  lineCounter.textContent = `${source === '' ? 0 : source.split('\n').length} lines`;
-  commandCounter.textContent = `${outcome.commandCount} commands`;
+  lineCounter.textContent = lineCountLabel(source === '' ? 0 : gutterCount(source));
+  commandCounter.textContent = commandCountLabel(outcome.commandCount);
+  outputLineCounter.textContent = lineCountLabel(gutterCount(outcome.output));
   updateGutter();
 }
 
@@ -157,17 +203,10 @@ function scheduleCompile(): void {
   debounceTimer = window.setTimeout(runCompile, DEBOUNCE_MS);
 }
 
-/* --------------------------------------------------------------- gutter */
+/* ---------------------------------------------------------------- gutter */
 
 function updateGutter(): void {
-  const count = sourceEl.value === '' ? 1 : sourceEl.value.split('\n').length;
-  const frag = document.createDocumentFragment();
-  for (let i = 1; i <= count; i++) {
-    const row = document.createElement('div');
-    row.textContent = String(i);
-    frag.appendChild(row);
-  }
-  gutterEl.replaceChildren(frag);
+  fillGutter(gutterEl, gutterCount(sourceEl.value));
   syncGutterScroll();
 }
 
@@ -177,6 +216,7 @@ function syncGutterScroll(): void {
 
 sourceEl.addEventListener('scroll', syncGutterScroll);
 
+/** Select + scroll to a source line and briefly flash its gutter number. */
 function gotoSourceLine(lineNo: number): void {
   const lines = sourceEl.value.split('\n');
   const idx = Math.min(Math.max(lineNo, 1), lines.length) - 1;
@@ -189,9 +229,19 @@ function gotoSourceLine(lineNo: number): void {
   const target = idx * (Number.isFinite(lineHeight) ? lineHeight : 20) - sourceEl.clientHeight / 3;
   sourceEl.scrollTop = Math.max(0, target);
   syncGutterScroll();
+  flashGutterLine(idx);
 }
 
-/* -------------------------------------------------------------- presets */
+function flashGutterLine(idx: number): void {
+  const row = gutterEl.children[idx];
+  if (!(row instanceof HTMLElement)) return;
+  row.classList.remove('goto-flash');
+  void row.offsetWidth; // restart the animation even on a repeat jump
+  row.classList.add('goto-flash');
+  window.setTimeout(() => row.classList.remove('goto-flash'), FLASH_MS);
+}
+
+/* ---------------------------------------------------------------- presets */
 
 function setActivePreset(id: string | null): void {
   for (const btn of Array.from(presetRow.querySelectorAll('button'))) {
@@ -227,7 +277,7 @@ function updateFromFile(text: string, name: string): void {
   sourceEl.value = text;
   setActivePreset(null);
   runCompile();
-  lineCounter.title = `loaded ${name}`;
+  lineCounter.title = `已加载 ${name}`;
 }
 
 async function loadFile(file: File): Promise<void> {
@@ -276,17 +326,11 @@ editorShell.addEventListener('drop', (event) => {
   if (file) void loadFile(file);
 });
 
-/* ------------------------------------------------- toolbar: mode/seed/fmt */
+/* ------------------------------------------------- toolbar: mode/format */
 
 modeSelect.addEventListener('change', () => {
   state.mode = modeSelect.value === 'optimized' ? 'optimized' : 'faithful';
   runCompile();
-});
-
-seedInput.addEventListener('input', () => {
-  const parsed = Number.parseInt(seedInput.value, 10);
-  state.seed = Number.isFinite(parsed) ? parsed : DEFAULT_SEED;
-  scheduleCompile();
 });
 
 for (const btn of Array.from(formatToggle.querySelectorAll('button'))) {
@@ -298,6 +342,73 @@ for (const btn of Array.from(formatToggle.querySelectorAll('button'))) {
     runCompile();
   });
 }
+
+/* ------------------------------------------------------- seed popover */
+
+function setSeedPopover(open: boolean): void {
+  seedPopover.hidden = !open;
+  seedBtn.setAttribute('aria-expanded', String(open));
+  if (open) {
+    seedInput.value = String(state.seed);
+    seedInput.classList.remove('invalid');
+    seedInput.focus();
+    seedInput.select();
+  }
+}
+
+function syncSeedLabel(): void {
+  seedValue.textContent = String(state.seed);
+}
+
+function applySeedFromInput(): void {
+  const parsed = parseSeed(seedInput.value);
+  if (parsed === undefined) {
+    seedInput.classList.add('invalid');
+    seedInput.focus();
+    return;
+  }
+  state.seed = parsed;
+  syncSeedLabel();
+  seedInput.classList.remove('invalid');
+  setSeedPopover(false);
+  runCompile();
+}
+
+seedBtn.addEventListener('click', () => {
+  setSeedPopover(seedPopover.hidden);
+});
+
+seedApply.addEventListener('click', applySeedFromInput);
+
+seedInput.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    applySeedFromInput();
+  }
+});
+
+seedReset.addEventListener('click', () => {
+  seedInput.value = String(DEFAULT_SEED);
+  state.seed = DEFAULT_SEED;
+  syncSeedLabel();
+  seedInput.classList.remove('invalid');
+  runCompile();
+});
+
+seedPopover.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.stopPropagation();
+    setSeedPopover(false);
+    seedBtn.focus();
+  }
+});
+
+document.addEventListener('pointerdown', (event) => {
+  if (seedPopover.hidden) return;
+  const target = event.target;
+  if (target instanceof Node && seedControl.contains(target)) return;
+  setSeedPopover(false);
+});
 
 /* ---------------------------------------------------- output actions */
 
@@ -322,8 +433,8 @@ copyBtn.addEventListener('click', () => {
   const text = lastOutcome?.output ?? '';
   navigator.clipboard
     .writeText(text)
-    .then(() => flash(copyBtn, '✓ Copied'))
-    .catch(() => flash(copyBtn, 'Copy failed', true));
+    .then(() => flash(copyBtn, '✓ 已复制'))
+    .catch(() => flash(copyBtn, '复制失败', true));
 });
 
 viewerBtn.addEventListener('click', () => {
@@ -347,6 +458,7 @@ downloadBtn.addEventListener('click', () => {
 
 /* ----------------------------------------------------------------- boot */
 
+syncSeedLabel();
 const bootPreset = PRESETS.find((preset) => preset.id === 'mixed');
 if (bootPreset) loadPreset(bootPreset);
 else runCompile();

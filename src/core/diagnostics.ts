@@ -15,7 +15,9 @@ export interface Diagnostic {
 }
 
 export interface TranspileOptions {
-  /** Default 'faithful'. 'optimized' is reserved and currently equivalent. */
+  /** Default 'faithful'. 'optimized' enables the benchmark optimizations:
+   *  algebraic simplification, dead-state elimination, bare-alias namespace
+   *  migration (sample./particle. fields) and surface-cut boundary clipping. */
   mode?: 'faithful' | 'optimized';
   /** Seed for deterministic random() translation. Default 20240613. */
   seed?: number;
@@ -64,7 +66,7 @@ export const DIAG = {
   RANDOM: 'W-RANDOM',
   PASSTHROUGH: 'I-PASSTHROUGH',
   CONT: 'W-CONT',
-  OPTIMIZED_RESERVED: 'I-OPTIMIZED-RESERVED',
+  OPTIMIZED_MODE: 'I-MODE-OPTIMIZED',
   /** Reserved for retired/deprecated MOD subcommand handling (spec §11 note); currently unused. */
   RETIRE: 'I-RETIRE',
   /** Flat speedExpression user-local variable assigned from particle-stage

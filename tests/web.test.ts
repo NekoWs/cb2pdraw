@@ -1,6 +1,7 @@
 /**
  * Web workbench pure-logic tests (DOM-free): Mode B flattening, comment
- * stripping, preset zero-error compilation, highlighter losslessness.
+ * stripping, preset zero-error compilation, highlighter losslessness, and the
+ * zh-CN UI-shell helpers (seed parsing, status/badge labels, gutter counting).
  * The src/web/lib modules are importable here because they never touch
  * document/window; the DOM wiring itself lives in src/web/main.ts.
  */
@@ -10,6 +11,15 @@ import { PRESETS } from '../src/web/lib/presets.js';
 import { isCommentLine, stripCommentLines, toSingleLine } from '../src/web/lib/format.js';
 import { highlightLine } from '../src/web/lib/highlight.js';
 import { compile, DEFAULT_SEED } from '../src/web/lib/compile.js';
+import {
+  badgeLabels,
+  commandCountLabel,
+  diagLabel,
+  gutterCount,
+  lineCountLabel,
+  parseSeed,
+  statusOf,
+} from '../src/web/lib/shell.js';
 
 const opts = { mode: 'faithful' as const, seed: DEFAULT_SEED, format: 'A' as const };
 
@@ -121,5 +131,67 @@ describe('highlighter', () => {
     const segs = highlightLine(line);
     expect(segs.some((seg) => seg.cls === 'comment')).toBe(false);
     expect(segs.map((seg) => seg.text).join('')).toBe(line);
+  });
+});
+
+describe('shell helpers (zh-CN UI)', () => {
+  it('parseSeed accepts trimmed integer literals only', () => {
+    expect(parseSeed('20240613')).toBe(20240613);
+    expect(parseSeed(' 42 ')).toBe(42);
+    expect(parseSeed('-7')).toBe(-7);
+    expect(parseSeed('0')).toBe(0);
+    expect(parseSeed('99999999999999')).toBe(99999999999999);
+    expect(parseSeed(String(Number.MAX_SAFE_INTEGER))).toBe(Number.MAX_SAFE_INTEGER);
+  });
+
+  it('parseSeed rejects non-integer / empty / oversized input', () => {
+    expect(parseSeed('')).toBeUndefined();
+    expect(parseSeed('   ')).toBeUndefined();
+    expect(parseSeed('abc')).toBeUndefined();
+    expect(parseSeed('1.5')).toBeUndefined();
+    expect(parseSeed('1e5')).toBeUndefined();
+    expect(parseSeed('--7')).toBeUndefined();
+    expect(parseSeed('99999999999999999999')).toBeUndefined();
+  });
+
+  it('statusOf maps empty input to 待机', () => {
+    expect(statusOf('', 0, 0)).toEqual({ key: 'standby', label: '待机' });
+    expect(statusOf('   \n  ', 0, 0)).toEqual({ key: 'standby', label: '待机' });
+  });
+
+  it('statusOf reports exact counts for pass / fail', () => {
+    expect(statusOf('/particle x', 0, 3)).toEqual({
+      key: 'pass',
+      label: '编译成功 · 3 条命令',
+    });
+    expect(statusOf('/particle x', 2, 1)).toEqual({
+      key: 'fail',
+      label: '编译失败 · 2 个错误',
+    });
+  });
+
+  it('badgeLabels produce exact zh-CN counts', () => {
+    expect(badgeLabels(12, 0, 3)).toEqual({ commands: '12 条命令', errors: '0 个错误', warnings: '3 个警告' });
+    expect(badgeLabels(0, 5, 0)).toEqual({ commands: '0 条命令', errors: '5 个错误', warnings: '0 个警告' });
+  });
+
+  it('lineCountLabel / commandCountLabel carry the exact suffixes', () => {
+    expect(lineCountLabel(0)).toBe('0 行');
+    expect(lineCountLabel(42)).toBe('42 行');
+    expect(commandCountLabel(7)).toBe('7 条命令');
+  });
+
+  it('gutterCount keeps an empty buffer at one row and counts trailing newlines', () => {
+    expect(gutterCount('')).toBe(1);
+    expect(gutterCount('a')).toBe(1);
+    expect(gutterCount('a\nb')).toBe(2);
+    expect(gutterCount('a\nb\n')).toBe(3);
+    expect(gutterCount('\n')).toBe(2);
+  });
+
+  it('diagLabel maps severities to zh-CN level names', () => {
+    expect(diagLabel('warning')).toBe('警告');
+    expect(diagLabel('info')).toBe('信息');
+    expect(diagLabel('error')).toBe('错误');
   });
 });

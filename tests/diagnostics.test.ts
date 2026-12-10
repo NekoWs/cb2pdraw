@@ -141,7 +141,7 @@ describe('field-context diagnostics', () => {
   it("writing 't' in a speed context gets the cb_mt-reset message", () => {
     const src = tickLine('t=2');
     const d = find(src, DIAG.RO_T);
-    expect(d!.message).toBe("write to read-only 't' ignored; cb_mt resets each tick");
+    expect(d!.message).toBe("write to read-only 't' ignored; cb_mt resets each command run");
   });
 
   it('destroy writes are approximated as scale=0 with W-DESTROY', () => {
@@ -189,14 +189,14 @@ describe('W-RANDOM seeding', () => {
 
   it('salts are seed+occurrence: 999 → 1000 then 1001', () => {
     const r = transpileDetailed(`${lineA}\n${lineB}`, { seed: 999 });
-    expect(r.output).toContain('rand((i) * 7919 + 1000)');
-    expect(r.output).toContain('rand((i) * 7919 + 1001)');
+    expect(r.output).toContain('rand((sample.index) * 7919 + 1000)');
+    expect(r.output).toContain('rand((sample.index) * 7919 + 1001)');
   });
 
   it('default seed 20240613 → 20240614 then 20240615', () => {
     const r = transpileDetailed(`${lineA}\n${lineB}`);
-    expect(r.output).toContain('rand((i) * 7919 + 20240614)');
-    expect(r.output).toContain('rand((i) * 7919 + 20240615)');
+    expect(r.output).toContain('rand((sample.index) * 7919 + 20240614)');
+    expect(r.output).toContain('rand((sample.index) * 7919 + 20240615)');
   });
 });
 
@@ -297,7 +297,7 @@ describe('diagnostic catalog invariants', () => {
     );
     const first = r.diagnostics[0]!;
     expect(first.line).toBe(0);
-    expect(first.code).toBe(DIAG.OPTIMIZED_RESERVED);
+    expect(first.code).toBe(DIAG.OPTIMIZED_MODE);
     expect(first.severity).toBe('info');
   });
 });

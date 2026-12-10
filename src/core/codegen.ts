@@ -5,6 +5,11 @@
  * Iron law A is enforced structurally: positional `t` binds to `cb_t`
  * (static parameter-sample time, §6.2/§7.2) while motion `t` binds to
  * `cb_mt` (per-tick motion time, §7.4) — the two never share a binding.
+ * At speedStep === 1 the cb_mt timer retired as a separate state variable
+ * (bit-equivalent to `particle.ageTicks`, benchmark §6) and motion `t`
+ * binds there directly in both modes. Bare builtin aliases (i/n/u/age/
+ * life/progress) resolve through NAMESPACE_FALLBACK in both modes instead
+ * of bare engine passthrough (benchmark §6).
  *
  * This module is pure TypeScript (no Node APIs) and reusable by the future
  * static web UI.
@@ -23,6 +28,7 @@ import {
   VELOCITY_FIELDS,
   flattenValues,
   parseExpression,
+  scanWriteReadOrder,
   simplifyExpr,
   translateExpr,
   type Expr,
@@ -112,6 +118,24 @@ const BUILTIN_PASSTHROUGH = new Set([
   'PI', 'E', 'TAU', 'HALF_PI', 'QUARTER_PI', 'DEG2RAD', 'RAD2DEG',
   'true', 'false', 'undefined', 'this', 'when',
   'n', 'u', 't', 'age', 'life', 'progress', 'time',
+]);
+/** Namespace migration (benchmark §6, BOTH modes): bare builtin aliases read
+ *  as the engine-owned field carrying the same value. Inserted in makeCtx
+ *  BETWEEN statement binds and engine passthrough, so only PURE reads reach
+ *  here — pre-bound user targets (Bug 2) and explicit caller binds (age/life/
+ *  progress in the speed map, i/n/u in the form-A predicate binds) win
+ *  first. `t` is deliberately absent: its binding is context-specific
+ *  (cb_t static / cb_mt or particle.ageTicks motion) and always resolved by
+ *  the caller's reads map. The aliases stay in BUILTIN_PASSTHROUGH (harmless
+ *  final tier). Writes to these names still lower to cb_var_* slots via the
+ *  statement branches — only reads migrate. */
+const NAMESPACE_FALLBACK = new Map<string, string>([
+  ['i', 'sample.index'],
+  ['n', 'sample.count'],
+  ['u', 'sample.u'],
+  ['age', 'particle.ageTicks'],
+  ['life', 'particle.lifeTicks'],
+  ['progress', 'particle.progress'],
 ]);
 const POS_FIELDS = new Set(['x', 'y', 'z']);
 const POLAR_POS_FIELDS = new Set(['dis', 's1', 's2']);
@@ -377,6 +401,11 @@ function makeCtx(
     bind: (name: string): string | undefined => {
       const bound = reads.get(name);
       if (bound !== undefined) return bound;
+      // Namespace migration (benchmark §6): bare aliases resolve to their
+      // engine-owned fields (i → sample.index, n/u → sample.count/u,
+      // age/life/progress → particle.*). Only pure reads get here.
+      const ns = NAMESPACE_FALLBACK.get(name);
+      if (ns !== undefined) return ns;
       // Bare `initial` is a vec3 group name, not a variable (Kotlin
       // inputVectors); bind it to its position component (spec §6.2).
       if (name === 'initial') return 'initial.pos';
@@ -410,7 +439,7 @@ function makeCtx(
           'random() usage seeded deterministically (once per file)',
         );
       }
-      return `rand((i) * 7919 + ${opts.seed + randomState.occ})`;
+      return `rand((sample.index) * 7919 + ${opts.seed + randomState.occ})`;
     },
   };
 }
@@ -455,6 +484,26 @@ function translateStaticProgram(args: StaticTranslateArgs): StaticTranslateResul
   let wrotePolar = false;
   let colorWritten = false;
   const colorConst = new Map<string, string>();
+
+  // Bug 2 (benchmark §6, BOTH modes): pre-bind user targets whose first read
+  // comes at or before their first write to a seeded cb_var_* slot — the
+  // early read must resolve to 0 (MOD unwritten-field default), not to an
+  // engine-input passthrough (`i` → sample index, `dt`, ...) or the bare-
+  // name namespace fallback. Targets already bound in `reads` (fields) and
+  // engine-owned names stay off the user path. Pre-bound targets are always
+  // in everRead, so optimized dead-state elimination never prunes them.
+  const staticPrebound = new Set<string>();
+  const staticSkip = new Set(['dt', 'pos', 'color', 'initial', 'time']);
+  const staticScan = scanWriteReadOrder(program);
+  for (const [target, wIdx] of staticScan.firstWrite) {
+    const rIdx = staticScan.firstRead.get(target);
+    if (rIdx === undefined || rIdx > wIdx) continue;
+    if (reads.has(target) || staticSkip.has(target)) continue;
+    const slot = userFactory(target);
+    staticPrebound.add(target);
+    reads.set(target, slot);
+    initLines.push(`let ${slot} = 0;`);
+  }
 
   for (const stmt of program) {
     const stmtWrites = new Map<string, string>();
@@ -514,9 +563,37 @@ function translateStaticProgram(args: StaticTranslateArgs): StaticTranslateResul
           // User-local variable (spec §6.1/§6.3 v1.3): lower to a versioned
           // init `let` — no warning, reserved names included. Later reads in
           // this program bind to the generated name via stmtWrites below.
-          const name = userFactory(target);
-          initLines.push(`let ${name} = ${rhs};`);
-          stmtWrites.set(target, name);
+          //
+          // Bug 2 (BOTH modes): a pre-bound target (first read at/before
+          // first write) keeps its pre-seeded slot — the seed
+          // `let slot = 0;` is already in initLines and pre-write reads
+          // resolved to the slot. Subsequent writes allocate the NEXT
+          // versioned `let` (spec §6.1/§6.3), never a bare reassignment:
+          // the emitter block grammar accepts only `let` declarations and
+          // visual-output writes inside `init {}` (ParticleViewer
+          // emitter-block.ts issue.output rejects bare `slot = rhs;`).
+          // Bug 3 (optimized only): dead-state elimination drops slots for
+          // targets never read anywhere in the program; a constant RHS
+          // inlines the literal into later reads instead of keeping state.
+          const optimized = opts.mode === 'optimized';
+          if (staticPrebound.has(target)) {
+            if (optimized && isConstantRhs(rhs)) {
+              // Seeded slot keeps 0 for the already-translated pre-write
+              // reads; later reads inline the literal via stmtWrites.
+              stmtWrites.set(target, rhs);
+            } else {
+              const name = userFactory(target);
+              initLines.push(`let ${name} = ${rhs};`);
+              stmtWrites.set(target, name);
+            }
+          } else if (optimized && !staticScan.everRead.has(target)) {
+            // Dead write: no slot, no init line (whole-program scan).
+            stmtWrites.set(target, rhs);
+          } else {
+            const name = userFactory(target);
+            initLines.push(`let ${name} = ${rhs};`);
+            stmtWrites.set(target, name);
+          }
         }
       });
     }
@@ -557,8 +634,10 @@ interface SpeedChainResult {
 function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
   const { lineNo, program, speed, speedStep, initColorReads, diags, opts, randomState, once } = input;
   const reads = new Map<string, string>([
-    // Iron law A: motion `t` → cb_mt (never cb_t).
-    ['t', 'cb_mt'],
+    // Iron law A: motion `t` → cb_mt (never cb_t) — except at speedStep === 1,
+    // where the retired timer is bit-equivalent to `particle.ageTicks`
+    // (benchmark §6, BOTH modes); cb_mt is then not seeded or advanced.
+    ['t', speedStep === 1 ? 'particle.ageTicks' : 'cb_mt'],
     // §6.2 dynamic read bindings (v1.3.4 motion model): x/y/z are
     // command-origin-local coordinates — the same frame as form B grid
     // offsets and the pd `doc/emitter-block.md` frame example. The old
@@ -609,8 +688,10 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     ['vy', 'cb_vy'],
     ['vz', 'cb_vz'],
     ['destroy', '0'],
-    ['age', 'age'],
-    ['life', 'life'],
+    // Namespace migration (benchmark §6, BOTH modes): age/life read the
+    // particle-owned tick counters instead of bare builtin aliases.
+    ['age', 'particle.ageTicks'],
+    ['life', 'particle.lifeTicks'],
   ]);
   if (input.readOverrides) {
     for (const [k, v] of input.readOverrides) reads.set(k, v);
@@ -631,6 +712,26 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
 
   const hasProgram = program !== null;
   const hasSpeed = speed[0] !== 0 || speed[1] !== 0 || speed[2] !== 0;
+
+  // Bug 2 (benchmark §6, BOTH modes): pre-bind user targets whose first read
+  // comes at or before their first write to a seeded cb_var_* slot, so
+  // pre-write reads resolve to 0 (MOD unwritten-field default) instead of an
+  // engine-input passthrough or the bare-name fallback. `reads.set` makes the
+  // pre-write read bind to the slot (makeCtx consults `reads` first); filling
+  // `userNames` lets the seed loop below emit the `= 0` state seeds
+  // automatically and the walk branch reuses the slot.
+  const speedPrebound = new Set<string>();
+  const speedSkip = new Set(['dt', 'pos', 'color', 'initial', 'time']);
+  const speedScan = scanWriteReadOrder(program);
+  for (const [target, wIdx] of speedScan.firstWrite) {
+    const rIdx = speedScan.firstRead.get(target);
+    if (rIdx === undefined || rIdx > wIdx) continue;
+    if (reads.has(target) || speedSkip.has(target)) continue;
+    const slot = userFactory(target);
+    speedPrebound.add(target);
+    userNames.set(target, slot);
+    reads.set(target, slot);
+  }
 
   if (hasProgram) {
     for (const stmt of program) {
@@ -670,7 +771,7 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
                 lineNo,
                 DIAG.RO_T,
                 'warning',
-                "write to read-only 't' ignored; cb_mt resets each tick",
+                "write to read-only 't' ignored; cb_mt resets each command run",
               );
             }
           } else if (RECORD_ONLY_FIELDS.has(target)) {
@@ -679,9 +780,31 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
             // User-local variable (spec §6.1/§6.3 v1.3): lower to a state
             // variable — folded to the final write, seeded 0 above/below.
             // Reserved builtin names lower too (no warning, §6.1).
-            if (!userNames.has(target)) userNames.set(target, userFactory(target));
-            writesU.set(target, rhs);
-            stmtWrites.set(target, userNames.get(target) ?? target);
+            //
+            // Bug 2 (BOTH modes): a pre-bound target (first read at/before
+            // first write) reuses its pre-seeded slot from userNames, so
+            // pre-write reads resolve and the tick line reassigns it every
+            // tick (sequential re-execution semantics).
+            // Bug 3 (optimized only): dead-state elimination drops writes
+            // whose target is never read anywhere; a constant RHS inlines
+            // the literal into later reads instead of allocating state.
+            // Pre-bound targets keep slot + per-tick reassignment even for
+            // constant RHS — pre-write reads must observe the written value
+            // from the next tick (matches faithful semantics).
+            const optimized = opts.mode === 'optimized';
+            const prebound = speedPrebound.has(target);
+            if (optimized && !prebound && !speedScan.everRead.has(target)) {
+              // Dead write: no state, no seed, no tick line.
+              stmtWrites.set(target, rhs);
+            } else if (optimized && !prebound && isConstantRhs(rhs)) {
+              // Constant fold: later reads inline the literal via stmtWrites;
+              // no writesU entry → no tick line, no state allocation.
+              stmtWrites.set(target, rhs);
+            } else {
+              if (!userNames.has(target)) userNames.set(target, userFactory(target));
+              writesU.set(target, rhs);
+              stmtWrites.set(target, userNames.get(target) ?? target);
+            }
           }
         });
       }
@@ -720,7 +843,8 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     // so first-tick reads resolve inside the state scope (unwritten = MOD
     // field default 0, so the seed is exact).
     for (const name of userNames.values()) stateLines.push(`${name} = 0`);
-    if (hasProgram) stateLines.push('cb_mt = 0');
+    // cb_mt retired at speedStep === 1 (bit-equivalent to particle.ageTicks).
+    if (hasProgram && speedStep !== 1) stateLines.push('cb_mt = 0');
   }
 
   // tick (v1.3.4 revised): per-axis PAIRS in x,y,z order — E-written axes
@@ -749,7 +873,7 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     for (const [target, rhs] of writesU) {
       tickLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
     }
-    if (hasProgram) tickLines.push(`cb_mt = cb_mt + ${fmt(speedStep)}`);
+    if (hasProgram && speedStep !== 1) tickLines.push(`cb_mt = cb_mt + ${fmt(speedStep)}`);
   }
 
   // frame (v1.3.4 revised): absolute-position mirror lines FIRST when the
@@ -799,7 +923,7 @@ function gaussInitLines(unit: NormalUnit): string[] {
     const name = `cb_o${AXIS_NAMES[idx]}`;
     comps.push(name);
     lets.push(
-      `let ${name} = sqrt(-2 * ln(rand((i) * 7919 + ${salt}) + 1e-12)) * cos(2 * PI * rand((i) * 7919 + ${salt + 1})) * ${fmt(std)};`,
+      `let ${name} = sqrt(-2 * ln(rand((sample.index) * 7919 + ${salt}) + 1e-12)) * cos(2 * PI * rand((sample.index) * 7919 + ${salt + 1})) * ${fmt(std)};`,
     );
   });
   // Componentwise pos writes (spec §7.1/§11-D13, probe-validated in init and
@@ -938,7 +1062,7 @@ function emitParameter(
     ['life', 'life'],
   ]);
 
-  const initLines: string[] = [`let cb_t = ${fmt(unit.begin)} + ${fmt(unit.step)} * i;`];
+  const initLines: string[] = [`let cb_t = ${fmt(unit.begin)} + ${fmt(unit.step)} * sample.index;`];
   let wrotePos = false;
   let wrotePolar = false;
   let colorWritten = false;
@@ -1142,12 +1266,12 @@ const PARTICLE_READBIND: ReadonlyMap<string, string> = new Map([
 ]);
 
 /** Post-substitution string test: does the emitted RHS text still contain a
- *  particle-stage token? (initial.pos.* / particle.* / pos.x|y|z — including
- *  tokens folded in by dis/s1/s2/ddis/ds1/ds2 bindings.) False positives are
- *  impossible in practice: emitted cb_* variable names never contain these
- *  substrings. */
+ *  particle-stage token? (initial.pos.* / particle.* / sample.* / pos.x|y|z —
+ *  including tokens folded in by dis/s1/s2/ddis/ds1/ds2 bindings and the
+ *  sample.index random salt.) False positives are impossible in practice:
+ *  emitted cb_* variable names never contain these substrings. */
 function usesParticleToken(rhs: string): boolean {
-  return /initial\.pos|particle\.|pos\.[xyz]/.test(rhs);
+  return /initial\.pos|particle\.|sample\.|pos\.[xyz]/.test(rhs);
 }
 
 /**
@@ -1214,6 +1338,10 @@ function isConstantRhs(rhs: string): boolean {
 // the FINAL translated strings (predicate + move/update RHS + surface
 // formula) so bindings, diagnostics and random consumption are all already
 // resolved.
+// Flat-emitter ONLY (emitConditionalFlat is the sole call site): the block/
+// static translators emit straight-line `let` chains whose statements are
+// already bound-folded at emit time, so a cross-statement string pool would
+// need version tracking for zero measurable savings (benchmark §3).
 // ---------------------------------------------------------------------------
 
 /** Every balanced paren pair in s (outermost AND nested), with positions. */
@@ -1389,12 +1517,14 @@ function applyCSE(pool: string[], allowParticleLets: boolean): Array<[string, st
 // conjunct `abs(<axis> - f(<other axes>)) < eps` with a small positive eps
 // describes an explicit 2D surface embedded in the 3D sample grid. Collapsing
 // the grid along <axis> (from == to == 0) and writing `pos.<axis> = f(...)`
-// at birth reproduces the same particle set exactly: the spawn write runs
-// before the birth-time filter (ParticleViewer birth phase), so the surviving
-// conjunct re-evaluates to `abs(0) < eps` — true — and the remaining
-// conjuncts cull identically. `spawn { pos.<axis> = … }` is validator-proven
-// legal output-field syntax (emitter.ts setOutput birth phase; formulaNames
-// includes pos).
+// at birth would make the surviving conjunct re-evaluate to `abs(0) < eps` —
+// true — leaving the column grid UNFILTERED (Bug 1). Fix: the vacuous
+// conjunct is REPLACED at the AST level (see the clip splice in
+// emitConditional) by the boundary clip `from <= f(...) <= to` over the
+// ORIGINAL axis range, so columns whose f falls outside the sampled grid are
+// culled at birth while crest columns (f exactly on a range edge) survive.
+// `spawn { pos.<axis> = … }` is validator-proven legal output-field syntax
+// (emitter.ts setOutput birth phase; formulaNames includes pos).
 // ---------------------------------------------------------------------------
 
 interface SurfaceCut {
@@ -1403,6 +1533,9 @@ interface SurfaceCut {
   /** The surface formula f, in source identifiers (x/y/z); translated later
    *  in the predicate context where x/y/z bind to pos.x/pos.y/pos.z. */
   f: Expr;
+  /** Index of the matched conjunct in the flattened top-level conjunction —
+   *  the splice target for the Bug-1 boundary clip. */
+  conjIndex: number;
 }
 
 const AXIS_INDEX: ReadonlyMap<string, 0 | 1 | 2> = new Map([
@@ -1419,6 +1552,30 @@ function flattenConjuncts(e: Expr): Expr[] {
   return [e];
 }
 
+/** Replace the n-th leaf conjunct of the &&/& spine (leaf-counting DFS:
+ *  nested conjunctions recurse, every other node counts as one leaf). Only
+ *  nodes on the path to the replaced leaf are rebuilt; every unchanged
+ *  subtree keeps its reference — so the predProgram splice driven by
+ *  `stmt.e === predAst` stays consistent. Returns the original node when
+ *  nothing changed. */
+function replaceNthConjunct(e: Expr, replacement: Expr, n: number): Expr {
+  if (e.k === 'bin' && (e.op === '&' || e.op === '&&')) {
+    let count = 0;
+    const walk = (node: Expr): Expr => {
+      if (node.k === 'bin' && (node.op === '&' || node.op === '&&')) {
+        const a = walk(node.a);
+        const b = walk(node.b);
+        if (a === node.a && b === node.b) return node;
+        return { k: 'bin', op: node.op, a, b };
+      }
+      const idx = count++;
+      return idx === n ? replacement : node;
+    };
+    return walk(e);
+  }
+  return n === 0 ? replacement : e;
+}
+
 /** Detect the first surface-cut conjunct, or null. Requirements (benchmark
  *  §4): comparison `<`/`<=`; one side a single-arg `abs(...)` whose inner is
  *  `coord - f` or `f - coord` with coord a bare x/y/z identifier; the other
@@ -1431,7 +1588,7 @@ function flattenConjuncts(e: Expr): Expr[] {
  *  nondeterministic calls. */
 function detectSurfaceCut(pred: Expr, step: number): SurfaceCut | null {
   const maxEps = step * 0.55;
-  for (const conj of flattenConjuncts(pred)) {
+  for (const [conjIndex, conj] of flattenConjuncts(pred).entries()) {
     if (conj.k !== 'bin' || (conj.op !== '<' && conj.op !== '<=')) continue;
     const pairs: Array<[Expr, Expr]> = [
       [conj.a, conj.b],
@@ -1499,6 +1656,7 @@ function detectSurfaceCut(pred: Expr, step: number): SurfaceCut | null {
         axisIndex: AXIS_INDEX.get(coordName)!,
         axisName: coordName as 'x' | 'y' | 'z',
         f,
+        conjIndex,
       };
     }
   }
@@ -1564,6 +1722,25 @@ function translateFlatE(
   let destroyRhs: string | null = null;
   let recSeen = false;
 
+  // Bug 2 (benchmark §6, BOTH modes): pre-bind user targets whose first read
+  // comes at or before their first write to a seeded cb_var_* slot, so the
+  // pre-write read resolves to the slot (0 until the first update) instead of
+  // degrading to '0'/W-UNKNOWN-ID. Names already bound in `reads` (i/n/u,
+  // pos/color/initial, particle fields, t/dt/...) are deliberately skipped —
+  // the pre-bind only claims unbound user names; engine-owned dt/time stay off
+  // the user path. Filling `userNames` lets the seed loop below emit
+  // `with variable <slot> 0` and the update loop reassign the slot every tick.
+  const flatSkip = new Set(['dt', 'time']);
+  const flatScan = scanWriteReadOrder(program);
+  for (const [target, wIdx] of flatScan.firstWrite) {
+    const rIdx = flatScan.firstRead.get(target);
+    if (rIdx === undefined || rIdx > wIdx) continue;
+    if (reads.has(target) || flatSkip.has(target)) continue;
+    const slot = userFactory(target);
+    userNames.set(target, slot);
+    reads.set(target, slot);
+  }
+
   for (const stmt of program) {
     const stmtWrites = new Map<string, string>();
     if (stmt.k === 'expr') {
@@ -1617,6 +1794,12 @@ function translateFlatE(
         // later read directly (no cb_var_* allocation, no seed, no update
         // line); a non-constant write allocates the versioned `cb_var_*`
         // state variable, seeded 0 (unwritten = MOD field default 0).
+        // Bug 2 exception: a pre-bound target (first read at/before first
+        // write) already owns a seeded slot from the pre-scan above — the
+        // constant branch's writesU entry then passes the userNames gate in
+        // the update loop and reassigns `slot = rhs` every tick, so pre-write
+        // reads observe the written value from the next tick (sequential
+        // re-execution, matching the speed chain).
         // Reserved builtin names lower too (no warning, §6.1).
         if (isConstantRhs(rhs)) {
           writesU.set(target, rhs);
@@ -2029,12 +2212,14 @@ function emitConditional(
   // the grid along <axis> (effective radius 0 → a single slice) and re-inject
   // the surface as a birth-time `pos.<axis> = f(...)` spawn write: spawn writes
   // run at birth BEFORE the birth-time filter (emission.ts birth()), so the
-  // collapsed filter's surface conjunct re-evaluates at |0| < eps — true — and
-  // the remaining conjuncts cull exactly as before. The filter TEXT is
-  // byte-identical to the faithful mode, so optimized output can never emit
-  // syntax that would fail validation. Form B only (hasE): Form A's compose has
-  // no motion phase to hang a spawn write on, and its where-clause already
-  // culls the same cells natively.
+  // collapsed filter's surface conjunct always re-evaluates true — which would
+  // leave the column grid UNFILTERED (Bug 1). Fix: the vacuous conjunct is
+  // REPLACED by the boundary clip `from <= f(...) <= to` over the ORIGINAL axis
+  // range (splice below the grid closure), so columns whose f falls outside
+  // the sampled grid are culled at birth and crest columns (f exactly on a
+  // range edge) survive. Form B only (hasE): Form A's compose has no motion
+  // phase to hang a spawn write on, and its where-clause already culls the
+  // same cells natively.
   const surface =
     opts.mode === 'optimized' && hasE && predAst !== null
       ? detectSurfaceCut(predAst, unit.step)
@@ -2057,6 +2242,40 @@ function emitConditional(
   const gx = grid(surface !== null && surface.axisIndex === 0 ? 0 : rx, unit.step);
   const gy = grid(surface !== null && surface.axisIndex === 1 ? 0 : ry, unit.step);
   const gz = grid(surface !== null && surface.axisIndex === 2 ? 0 : rz, unit.step);
+  // Bug 1 boundary clip: replace the (now vacuous) surface conjunct with
+  // `from <= f(...) <= to` over the ORIGINAL axis range, so columns whose f
+  // falls outside the sampled grid are culled at birth while crest columns
+  // (f exactly on a range edge) survive. Spliced into the predicate AST by
+  // reference equality BEFORE predIds/predReads are computed, so the clip
+  // rides the normal translation path — it adds only num/bin nodes (no new
+  // ids, no random consumption). Unconditional on the detection gate above
+  // (optimized + Form B already ensured there).
+  if (surface !== null && predAst !== null) {
+    const original = grid(unit.range[surface.axisIndex], unit.step);
+    const clip: Expr = {
+      k: 'bin',
+      op: '&&',
+      a: {
+        k: 'bin',
+        op: '>=',
+        a: surface.f,
+        b: { k: 'num', text: fmt(original.from), v: original.from },
+      },
+      b: {
+        k: 'bin',
+        op: '<=',
+        a: surface.f,
+        b: { k: 'num', text: fmt(original.to), v: original.to },
+      },
+    };
+    for (const stmt of predProgram) {
+      if (stmt.k === 'expr' && stmt.e === predAst) {
+        stmt.e = replaceNthConjunct(stmt.e, clip, surface.conjIndex);
+        predAst = stmt.e;
+        break;
+      }
+    }
+  }
   const cells = gx.n * gy.n * gz.n;
   if (cells > GRID_HARD_CELLS) {
     pushDiag(

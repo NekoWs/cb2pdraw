@@ -526,7 +526,8 @@ export function hasRandom(e: Expr): boolean {
   }
 }
 
-/** Collect all referenced identifiers. */
+/** Collect all referenced identifiers (including function names at call
+ *  sites). For pure READ-id scans use `collectReadIds` below. */
 export function collectIds(e: Expr, out: Set<string>): void {
   switch (e.k) {
     case 'num':
@@ -554,6 +555,75 @@ export function collectIds(e: Expr, out: Set<string>): void {
       e.items.forEach((it) => collectIds(it, out));
       return;
   }
+}
+
+/** Collect only identifier READS (no call names): the correct basis for
+ *  write/read-order scans and pre-bind detection (Bug 2). */
+export function collectReadIds(e: Expr, out: Set<string>): void {
+  switch (e.k) {
+    case 'num':
+      return;
+    case 'id':
+      out.add(e.name);
+      return;
+    case 'un':
+      collectReadIds(e.e, out);
+      return;
+    case 'bin':
+      collectReadIds(e.a, out);
+      collectReadIds(e.b, out);
+      return;
+    case 'tern':
+      collectReadIds(e.c, out);
+      collectReadIds(e.a, out);
+      collectReadIds(e.b, out);
+      return;
+    case 'call':
+      e.args.forEach((a) => collectReadIds(a, out));
+      return;
+    case 'tuple':
+      e.items.forEach((it) => collectReadIds(it, out));
+      return;
+  }
+}
+
+/** First-write/first-read statement indices per identifier (Bug 2 pre-bind
+ *  detection; benchmarks §6). A target whose first READ comes at or before
+ *  its first WRITE must bind to a seeded state slot so the early read sees
+ *  0 (unwritten-field default) instead of an engine-input passthrough; a
+ *  pure-read name (no write anywhere) is never pre-bound and falls through
+ *  to the caller's binds (namespace fallback / engine passthrough).
+ *  Assignment targets contribute to firstWrite ONLY — see the loop below. */
+export function scanWriteReadOrder(program: Program | null): {
+  firstWrite: Map<string, number>;
+  firstRead: Map<string, number>;
+  everRead: Set<string>;
+} {
+  const firstWrite = new Map<string, number>();
+  const firstRead = new Map<string, number>();
+  const everRead = new Set<string>();
+  if (program === null) return { firstWrite, firstRead, everRead };
+  program.forEach((stmt, idx) => {
+    const reads = new Set<string>();
+    if (stmt.k === 'expr') {
+      collectReadIds(stmt.e, reads);
+    } else {
+      stmt.values.forEach((v) => collectReadIds(v, reads));
+      // Targets count as WRITES only — never as reads. Counting them would
+      // make every written target "read" itself at its own write index
+      // (firstRead === firstWrite), so an `rIdx <= wIdx` pre-bind test would
+      // claim every target; pure-write targets must also stay out of everRead
+      // so dead-state elimination can prune them.
+      stmt.targets.forEach((t) => {
+        if (!firstWrite.has(t)) firstWrite.set(t, idx);
+      });
+    }
+    reads.forEach((id) => {
+      everRead.add(id);
+      if (!firstRead.has(id)) firstRead.set(id, idx);
+    });
+  });
+  return { firstWrite, firstRead, everRead };
 }
 
 // ---------------------------------------------------------------------------
