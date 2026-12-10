@@ -22,6 +22,7 @@ import {
   MOD_FIELDS,
   collectIds,
   ExprParseError,
+  evalConst,
   hasRandom,
   RECORD_ONLY_FIELDS,
   VELOCITY_FIELDS,
@@ -469,6 +470,11 @@ interface StaticTranslateResult {
   colorConst: Map<string, string>;
 }
 
+/** These identities hold exactly and do not remove any dynamic reads. */
+function foldBlockTrig(rhs: string): string {
+  return rhs.replace(/\b(sin|cos)\(0\)/g, (_, name: string) => name === 'sin' ? '0' : '1');
+}
+
 function translateStaticProgram(args: StaticTranslateArgs): StaticTranslateResult {
   const { program, polar, rgba, reads, initLines, lineNo, diags, opts, randomState, once } = args;
   const ctx = makeCtx(reads, lineNo, once, diags, opts, randomState);
@@ -509,14 +515,18 @@ function translateStaticProgram(args: StaticTranslateArgs): StaticTranslateResul
     } else {
       const { values, notes } = flattenValues(stmt.values, stmt.targets.length);
       noteFlatten(notes, lineNo, diags, once);
-      const rhsList = values.map((v) => translateExpr(v, ctx));
+      const rhsList = values.map((v) => foldBlockTrig(translateExpr(v, ctx)));
       stmt.targets.forEach((target, i) => {
         const rhs = rhsList[i] ?? '0';
         const posList = polar ? POLAR_POS_FIELDS : POS_FIELDS;
         if (posList.has(target)) {
-          const name = factory(target);
-          initLines.push(`let ${name} = ${rhs};`);
-          stmtWrites.set(target, name);
+          if (rhs === 'cb_t' || /^[+-]?\d+(?:\.\d+)?(?:e[+-]?\d+)?$/i.test(rhs)) {
+            stmtWrites.set(target, rhs);
+          } else {
+            const name = factory(target);
+            initLines.push(`let ${name} = ${rhs};`);
+            stmtWrites.set(target, name);
+          }
           if (polar) wrotePolar = true;
           else wrotePos = true;
         } else if (COLOR_FIELDS.has(target)) {
@@ -708,7 +718,6 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
   const userFactory = makeVarFactory('cb_var');
 
   const hasProgram = program !== null;
-  const hasSpeed = speed[0] !== 0 || speed[1] !== 0 || speed[2] !== 0;
 
   // Bug 2 (benchmark §6, BOTH modes): pre-bind user targets whose first read
   // comes at or before their first write to a seeded cb_var_* slot, so
@@ -738,7 +747,7 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
       } else {
         const { values, notes } = flattenValues(stmt.values, stmt.targets.length);
         noteFlatten(notes, lineNo, diags, once);
-        const rhsList = values.map((v) => translateExpr(v, ctx));
+        const rhsList = values.map((v) => foldBlockTrig(translateExpr(v, ctx)));
         stmt.targets.forEach((target, i) => {
           const rhs = rhsList[i] ?? '0';
           if (VELOCITY_FIELDS.has(target)) {
@@ -821,71 +830,25 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
     );
   }
 
-  // state (v1.3.4 revised): block emitters have no engine velocity
-  // registers to write — motion runs entirely on STATE: cb_v* velocity
-  // store + cb_d* position-delta accumulators (tick integrates per tick,
-  // frame mirrors the absolute pos per render; pd `doc/emitter-block.md`
-  // orbit example). tick/frame write targets must be pre-declared here or
-  // the validator fails with issue.output.
-  const stateGate = hasProgram || hasSpeed;
-  const motionGate = writesV.size > 0 || (!hasProgram && hasSpeed);
+  const stateUpdates = new Map<string, string | undefined>();
+  for (const axis of VELOCITY_FIELDS) stateUpdates.set(`cb_${axis}`, writesV.get(axis));
+  for (const [target, name] of userNames) stateUpdates.set(name, writesU.get(target));
+  if (hasProgram && speedStep !== 1) stateUpdates.set('cb_mt', `cb_mt + ${fmt(speedStep)}`);
+
   const stateLines: string[] = [];
-  if (stateGate) {
-    // Velocity-store seeds: E may read vx/vy/vz before writing them;
-    // unwritten = MOD field default 0, so the seed is exact.
-    if (hasProgram) stateLines.push('cb_vx = 0', 'cb_vy = 0', 'cb_vz = 0');
-    // Delta accumulators: cb_d = 0 at spawn → frame pos = initial, no flash.
-    if (motionGate) stateLines.push('cb_dx = 0', 'cb_dy = 0', 'cb_dz = 0');
-    // User-local seeds (spec §6.3 v1.3): declare every cb_var written in tick
-    // so first-tick reads resolve inside the state scope (unwritten = MOD
-    // field default 0, so the seed is exact).
-    for (const name of userNames.values()) stateLines.push(`${name} = 0`);
-    // cb_mt retired at speedStep === 1 (bit-equivalent to particle.ageTicks).
-    if (hasProgram && speedStep !== 1) stateLines.push('cb_mt = 0');
-  }
-
-  // tick (v1.3.4 revised): per-axis PAIRS in x,y,z order — E-written axes
-  // commit the folded FINAL rhs to the cb_v* store, then integrate
-  // `cb_dX = cb_dX + <same folded rhs>`. The integration INLINES the rhs
-  // TEXT (not the cb_vX variable): tick writes are parallel — every rhs
-  // reads pre-update state, so reading the variable would lag one tick;
-  // inlining = current-tick velocity, matching MOD move→integrate order
-  // and the flat form's applyWrites→integrate path. Unwritten axes
-  // integrate the constant seed (program present → 0, MOD customMove
-  // nanToZero semantics; absent → speed3 per axis). User-local writes
-  // follow, then the cb_mt advance last (E reads ran against the tick-entry
-  // state). Spec §6.2/§7.4.
   const tickLines: string[] = [];
-  if (stateGate) {
-    if (motionGate) {
-      for (const [a, axis] of ['vx', 'vy', 'vz'].entries()) {
-        const folded = writesV.get(axis);
-        const seed = hasProgram ? 0 : (speed[a] ?? 0);
-        const rhs = folded ?? (Number.isFinite(seed) ? fmt(seed) : '0');
-        if (folded !== undefined) tickLines.push(`cb_${axis} = ${rhs}`);
-        const d = `cb_d${axis.slice(1)}`;
-        tickLines.push(`${d} = ${d} + ${rhs}`);
-      }
-    }
-    for (const [target, rhs] of writesU) {
-      tickLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
-    }
-    if (hasProgram && speedStep !== 1) tickLines.push(`cb_mt = cb_mt + ${fmt(speedStep)}`);
-  }
-
-  // frame (v1.3.4 revised): absolute-position mirror lines FIRST when the
-  // chain moves — `pos.X = initial.pos.X + cb_dX` per axis. `initial` is
-  // captured AFTER the init writes (Kotlin RecipeRuntime L530 / web
-  // emission.ts L549), so spawn is exact: cb_d = 0 → pos = initial, no
-  // flash. frame reads state without advancing the sim (doc/emitter-block.md
-  // L29), so position accrues per tick while rendering only mirrors it —
-  // frame-rate independent. Committed color + destroy scaling follow; the
-  // caller skips the section when empty (spec §7.4).
   const frameLines: string[] = [];
-  if (motionGate) {
-    frameLines.push('pos.x = initial.pos.x + cb_dx');
-    frameLines.push('pos.y = initial.pos.y + cb_dy');
-    frameLines.push('pos.z = initial.pos.z + cb_dz');
+  for (const [index, axis] of AXIS_NAMES.entries()) {
+    const seed = hasProgram ? 0 : (speed[index] ?? 0);
+    const rhs = writesV.get(`v${axis}`) ?? fmt(seed);
+    if (/^[+-]?0$/.test(stripOuterParens(rhs))) continue;
+
+    // Tick writes read the previous state. Integrate this tick's formula
+    // directly; reading the velocity state here would add a tick of lag.
+    const delta = `cb_d${axis}`;
+    stateLines.push(`${delta} = 0`);
+    tickLines.push(`${delta} = ${delta} + ${rhs}`);
+    frameLines.push(`pos.${axis} = initial.pos.${axis} + ${delta}`);
   }
   if (colorWrites.size > 0) {
     const cr = colorWrites.get('cr') ?? initColorReads[0];
@@ -897,6 +860,25 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
   }
   if (destroyWrite !== null) {
     frameLines.push(`scale = (((${destroyWrite}) != 0) ? 0 : 1)`);
+  }
+
+  // Keep the transitive dependencies of position, color, and scale.
+  // A state variable that only feeds itself has no effect on those outputs.
+  const live = new Set<string>();
+  const markReads = (formula: string): void => {
+    for (const name of formula.match(/\bcb_\w+\b/g) ?? []) {
+      if (live.has(name) || !stateUpdates.has(name)) continue;
+      live.add(name);
+      const update = stateUpdates.get(name);
+      if (update !== undefined) markReads(update);
+    }
+  };
+  tickLines.forEach(markReads);
+  frameLines.forEach(markReads);
+  for (const [name, update] of stateUpdates) {
+    if (!live.has(name)) continue;
+    stateLines.push(`${name} = 0`);
+    if (update !== undefined) tickLines.push(`${name} = ${update}`);
   }
 
   return { stateLines, tickLines, frameLines };
@@ -1106,9 +1088,11 @@ function emitParameter(
     const d = reads.get('dis') ?? '0';
     const s1 = reads.get('s1') ?? '0';
     const s2 = reads.get('s2') ?? '0';
-    initLines.push(`pos.x = pos.x + ((${d}) * cos(${s2}) * cos(${s1}));`);
-    initLines.push(`pos.y = pos.y + ((${d}) * sin(${s2}));`);
-    initLines.push(`pos.z = pos.z + ((${d}) * cos(${s2}) * sin(${s1}));`);
+    const horizontal = s2 === '0' ? d : `(${d}) * cos(${s2})`;
+    const x = s1 === '0' ? horizontal : `(${horizontal}) * cos(${s1})`;
+    if (x !== '0') initLines.push(`pos.x = pos.x + (${x});`);
+    if (s2 !== '0') initLines.push(`pos.y = pos.y + ((${d}) * sin(${s2}));`);
+    if (s1 !== '0') initLines.push(`pos.z = pos.z + ((${horizontal}) * sin(${s1}));`);
   }
 
   // rgba families drive color entirely through the expression (init lines).
@@ -1410,15 +1394,20 @@ function nodeEstimate(body: string): number {
   return (leaves?.length ?? 0) + (ops?.length ?? 0);
 }
 
-// Flat lets are eager. Keep domain-sensitive operators and calls such as
-// sqrt out of lets so they stay behind their original predicate guards.
+// Flat lets are eager. A square root is safe to lift when its argument is
+// a sum of squares of particle coordinates. Leave other roots in their guards.
 const EAGER_SAFE_CALLS = new Set(['abs', 'atan', 'atan2', 'ceil', 'cos', 'floor', 'max', 'min', 'round', 'sign', 'sin']);
+const COORDINATE_SQUARE = /\b((?:initial\.)?pos\.[xyz]) \* \1\b/g;
 
 function safeToLift(s: string): boolean {
   if (/[/%^]/.test(s)) return false;
   const re = /[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(s)) !== null) {
+    if (m[0] === 'sqrt') {
+      const argument = balancedGroups(s).find((group) => group.start === re.lastIndex);
+      if (argument && /^[()+\s0]+$/.test(argument.body.replace(COORDINATE_SQUARE, '0'))) continue;
+    }
     if (!EAGER_SAFE_CALLS.has(m[0]!)) return false;
   }
   return true;
@@ -1500,6 +1489,63 @@ interface GridAxis {
   n: number;
   from: number;
   to: number;
+}
+
+interface SurfaceSlice {
+  height: Expr;
+  predicate: Expr;
+}
+
+function proveSurfaceSlice(predicate: Expr, [x, y, z]: [GridAxis, GridAxis, GridAxis], step: number): SurfaceSlice | null {
+  // Bound compilation work. The check is two-dimensional and examines only
+  // the nearest Y samples, since the predicate is narrower than two steps.
+  if (x.n * z.n > 65_536 || y.n <= 1 || !Number.isSafeInteger(y.n)) return null;
+  let height: Expr | undefined;
+  let width = 0;
+  const replace = (expr: Expr): Expr => {
+    if (expr.k !== 'bin') return expr;
+    if (expr.op === '&' || expr.op === '&&') return { ...expr, a: replace(expr.a), b: replace(expr.b) };
+    if (height || expr.op !== '<' || expr.a.k !== 'call' || expr.a.name !== 'abs' || expr.a.args.length !== 1) return expr;
+    const difference = expr.a.args[0]!;
+    const eps = signedLiteral(expr.b);
+    if (difference.k !== 'bin' || difference.op !== '-' || difference.a.k !== 'id' || difference.a.name !== 'y' ||
+      eps === null || eps <= 0 || eps > step * 0.55) return expr;
+    height = difference.b;
+    width = eps;
+    return { k: 'id', name: 'cb_surface_clip' };
+  };
+  const clipped = replace(predicate);
+  if (!height) return null;
+  const reads = new Set<string>();
+  collectIds(height, reads);
+  if (!reads.has('x') && !reads.has('z')) return null;
+  collectIds(clipped, reads);
+  const allowed = new Set(['x', 'z', 'cb_surface_clip', 'abs', 'sin', 'cos', 'exp', 'sqrt', 'pow', 'min', 'max']);
+  if ([...reads].some((name) => !allowed.has(name))) return null;
+
+  const env = new Map<string, number>();
+  for (let iz = 0; iz < z.n; iz++) {
+    env.set('z', z.from + iz * step);
+    for (let ix = 0; ix < x.n; ix++) {
+      env.set('x', x.from + ix * step);
+      const center = evalConst(height, env);
+      if (center === null || !Number.isFinite(center)) return null;
+      const expected = center >= y.from && center <= y.to ? 1 : 0;
+      env.set('cb_surface_clip', 1);
+      // Other conjuncts only observe X/Z. If they reject this column, it
+      // contributes zero particles under either predicate.
+      const enabled = evalConst(clipped, env);
+      if (enabled === null || !Number.isFinite(enabled)) return null;
+      if (enabled === 0) continue;
+      const nearest = Math.min(y.n - 1, Math.max(0, Math.round((center - y.from) / step)));
+      let matches = 0;
+      for (let iy = Math.max(0, nearest - 1); iy <= Math.min(y.n - 1, nearest + 1); iy++) {
+        if (Math.abs(y.from + iy * step - center) < width) matches++;
+      }
+      if (matches !== expected) return null;
+    }
+  }
+  return { height, predicate: clipped };
 }
 
 function gridAxis(radius: number, step: number): GridAxis {
@@ -1873,6 +1919,7 @@ function emitConditionalFlat(args: {
   head: [number, number, number, number];
   lifeClause: string | null;
   motion: Program | null;
+  surface: { height: string; predicate: string; gridFrom: string; gridTo: string } | null;
 }): EmitOutcome {
   const { unit, lineNo, diags, opts, randomState, once } = args;
   const integerStep = Number.isInteger(unit.speedStep ?? 1);
@@ -1910,13 +1957,15 @@ function emitConditionalFlat(args: {
   // withLets(command, emitterClock(…)) — no particle fields there), so
   // particle-token lets are liftable only when no update section emits.
   const hasUpdateSection = updateLines.length > 0 || !integerStep;
+  const surface = hasUpdateSection ? null : args.surface;
 
   // CSE pool: every final translated string that gets emitted — the
   // predicate, per-axis direct velocity RHS, the color
   // move lines, the update lines, and the destroy predicate. Index bookkeeping
   // lets each section rebuild from the pool after CSE rewrote it in place.
   const pool: string[] = [];
-  const predIdx = args.PRED !== null ? pool.push(args.PRED) - 1 : -1;
+  const predicate = surface?.predicate ?? args.PRED;
+  const predIdx = predicate !== null ? pool.push(predicate) - 1 : -1;
   const velIdx = new Map<string, number>();
   for (const axis of AXIS_NAMES) {
     const direct = velocityMoves.get(axis);
@@ -1934,8 +1983,9 @@ function emitConditionalFlat(args: {
   // → update → move → look → life → rate → burst.
   const parts: string[] = [
     `pdraw particle emitter ${args.name} at ${args.posTokens[0]} ${args.posTokens[1]} ${args.posTokens[2]}`,
-    `sample grid from ${args.gridFrom} to ${args.gridTo} step ${fmt(unit.step)}`,
+    `sample grid from ${surface?.gridFrom ?? args.gridFrom} to ${surface?.gridTo ?? args.gridTo} step ${fmt(unit.step)}`,
   ];
+  if (surface) parts.push(`let { y0 = ${surface.height} }`);
   if (lets.length > 0) {
     parts.push(`let { ${lets.map(([n, body]) => `${n} = ${body}`).join('; ')} }`);
   }
@@ -1945,6 +1995,7 @@ function emitConditionalFlat(args: {
   // full-point semantics) omits it entirely instead of culling everything.
   const PRED = predIdx >= 0 ? pool[predIdx]! : null;
   if (PRED !== null) parts.push(`filter "${PRED}"`);
+  if (surface) parts.push('spawn { pos.y = y0 }');
   // Space-joined (NOT `;`-joined): the flat section reader consumes bare
   // tokens between sections; a stray `;` after a numeric argument hard-fails
   // (probe d1). `;` remains the statement separator INSIDE { } blocks only.
@@ -1996,20 +2047,14 @@ function emitConditionalFlat(args: {
   }
   if (moveStmts.length > 0) parts.push(`move { ${moveStmts.join('; ')} }`);
 
-  // Flat look is ONE bare key-value section — no braces, no `=`, no `;`
-  // (readLook 'emitter' context, appearance.ts L120-181; probe d1): texture,
-  // STATIC color — named or #rrggbb/#rrggbbaa (parseHexColor accepts 6 or 8
-  // hex digits, colors.ts L135-139; no rgb() and no alpha field in flat look)
-  // — plus flags via input.flag(), which consumes ONLY true/false (input.ts
-  // L226-230: bare `none` is not consumed → hard-fail). Alpha ≠ 1 rides the
-  // 8-digit hex form; E-written channels ride the move-block member writes
-  // above, so the look color stays the spawn-frame fallback from the head.
+  // The flat look uses a static hex color and the canonical glow mode.
+  // Alpha ≠ 1 rides the eight-digit form. Motion color writes stay in move.
   const hexByte = (c: number): string =>
     Math.max(0, Math.min(255, Math.round(c * 255))).toString(16).padStart(2, '0');
   const aByte = Math.max(0, Math.min(255, Math.round(args.head[3] * 255)));
   const rgbHex = `#${hexByte(args.head[0])}${hexByte(args.head[1])}${hexByte(args.head[2])}`;
   const colorHex = aByte === 255 ? rgbHex : rgbHex + hexByte(aByte);
-  parts.push(`look texture ${args.particle} color ${colorHex} glow false`);
+  parts.push(`look texture ${args.particle} color ${colorHex} glow none`);
   if (args.lifeClause !== null) parts.push(args.lifeClause);
   // One-shot burst semantics (spec §7.3): MOD generates the WHOLE matching
   // surface the instant the command runs, so the emitter must not trickle at
@@ -2018,10 +2063,15 @@ function emitConditionalFlat(args: {
   // `rate all max all` = "set both to the sample count" (particle-commands.md
   // L261, command-v2-design.md L414): the full seed set is attempted every
   // tick from t=0 and the burst completes in ceil(G / limit) ticks.
-  parts.push('rate all max all');
-  parts.push('burst instanced'); // MUST be last (§flat grammar: burst finishes input).
+  parts.push('rate all max all burst instanced'); // Burst finishes the input.
 
-  return { kind: 'emit', lines: [parts.join(' ')], commands: 1 };
+  const command = parts.join(' ');
+  const lines = command.length <= 360 ? [command] : parts.map((part, index) => {
+    const indent = index === 0 ? '' : '  ';
+    const continuation = index === parts.length - 1 ? '' : ' \\';
+    return `${indent}${part}${continuation}`;
+  });
+  return { kind: 'emit', lines, commands: 1 };
 }
 
 /**
@@ -2087,7 +2137,14 @@ function emitConditional(
     !hasE && sp.every((speed) => speed === 0) &&
     !DYNAMIC_PREDICATE_NAMES.some((name) => predIds.has(name)) &&
     (predAst === null || !hasRandom(predAst)) && originalCells <= COMPOSE_CELLS_MAX;
-  if (opts.mode === 'optimized' && predAst !== null && (formA || originalCells <= FLAT_BIRTHS_PER_TICK)) {
+  const motionIds = new Set<string>();
+  for (const stmt of motion ?? []) {
+    for (const expr of stmt.k === 'expr' ? [stmt.e] : stmt.values) collectIds(expr, motionIds);
+  }
+  const slice = opts.mode === 'optimized' && !formA && predAst && !predIds.has('cb_surface_clip') &&
+    !['i', 'n', 'u', 'random', 'rand', 'hash', 'noise', 'fbm'].some((name) => motionIds.has(name))
+    ? proveSurfaceSlice(predAst, axes as [GridAxis, GridAxis, GridAxis], unit.step) : null;
+  if (opts.mode === 'optimized' && !slice && predAst !== null && (formA || originalCells <= FLAT_BIRTHS_PER_TICK)) {
     pruneGridLayers(axes, unit.step, predAst, motion);
   }
   const [gx, gy, gz] = axes as [GridAxis, GridAxis, GridAxis];
@@ -2211,6 +2268,17 @@ function emitConditional(
     return { kind: 'emit', lines, commands: 1 };
   }
 
+  let surface: Parameters<typeof emitConditionalFlat>[0]['surface'] = null;
+  if (slice) {
+    const height = translateExpr(slice.height, predCtx);
+    predReads.set('cb_surface_clip', `((y0 >= ${fmt(gy.from)}) && (y0 <= ${fmt(gy.to)}))`);
+    surface = {
+      height,
+      predicate: predicateSource(slice.predicate, translateExpr(slice.predicate, predCtx)),
+      gridFrom: `${fmt(gx.from)} 0 ${fmt(gz.from)}`,
+      gridTo: `${fmt(gx.to)} 0 ${fmt(gz.to)}`,
+    };
+  }
   return emitConditionalFlat({
     unit,
     lineNo,
@@ -2229,6 +2297,7 @@ function emitConditional(
     head,
     lifeClause,
     motion,
+    surface,
   });
 }
 

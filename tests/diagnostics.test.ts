@@ -47,7 +47,7 @@ describe('W-UNKNOWN-ID', () => {
     expect(d).toBeDefined();
     expect(d!.severity).toBe('warning');
     expect(d!.message).toBe("unknown identifier 'q7' has no binding in target scope; emitted as 0");
-    expect(r.output).toContain('let cb_x_1 = 0;'); // v1.3: bare unknown reads compile to 0
+    expect(r.output).not.toContain('pos.x ='); // a zero offset needs no write
   });
 
   it('names the unsupported call and emits a valid zero fallback', () => {
@@ -65,11 +65,11 @@ describe('W-UNKNOWN-ID', () => {
     expect(r.output).toContain('let cb_var_qq_1 = 1;');
   });
 
-  it('write to a user-local name in a speed expression seeds and assigns cb_var', () => {
+  it('unused writes to user-local names in speed expressions are removed', () => {
     const src = tickLine('qq=1');
     const r = transpileDetailed(src);
     expect(find(src, DIAG.UNKNOWN_ID)).toBeUndefined();
-    expect(r.output).toContain('cb_var_qq_1');
+    expect(r.output).not.toContain('cb_var_qq_1');
   });
 });
 

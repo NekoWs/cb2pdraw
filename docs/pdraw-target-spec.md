@@ -1,6 +1,10 @@
 # cb2pdraw → `/pdraw` 代码生成规格（唯一真相文档）
 
-> 状态：v1.3.6。优化模式只移除可以证明不会命中的网格层，保留原始筛选表达式和格点坐标。读到
+> 状态：v1.3.7。flat 曲面仅在逐列验证原网格与边界裁剪的存活数一致后降为单层。
+> 降维令 `y0` 为完整的原始高度公式，写入出生高度并保留原 Y 边界。出生高度和批次可随之改变。
+> 块状 emitter 省略未读取的状态与静止轴。超长 flat 命令的多行视图在子句边界续行。
+>
+> v1.3.6：优化模式可移除可以证明不会命中的网格层，保留原始筛选表达式和格点坐标。读到
 > 样本索引、计数、进度、随机值等身份相关数据时保留完整网格。零位移轴和未使用的参数时间绑定可省略。
 > 无效坐标、非整数计数和未闭合引号以 `W-ARGPARSE` 跳过；未知函数以 `W-UNKNOWN-ID` 回退到 `0`。
 > 生成的单行 `.mcfunction` 命令移除前导 `/`。
@@ -449,7 +453,7 @@ v1.3 起 conditional 不再用“全生成 + scale-gate 隐藏”模拟（§11-D
 每轴以 `floor(2*range/step + 1e-9) + 1` 估算单元数，x 最快。目标命令以相同起点和步长
 枚举，终点对齐到最后一个格点，保留浮点精度。优化模式可在以下条件下裁去空层：
 `abs(axis - 常数) < eps`（含 `<=`）只命中单一格点层、表达式不观察样本身份、
-而且裁剪不会合并跨 tick 的 flat 爆发。输出保留原谓词与原格点的坐标。曲面继续逐格采样。
+而且裁剪不会合并跨 tick 的 flat 爆发。输出保留原谓词与原格点的坐标。显式曲面逐列核对存活点数，满足 §7.3 的条件时可降维。
 总单元数 `G = ∏ nx_i`：
 - `G > 10,000,000` → 拒绝该命令（原行注释 + `W-GRIDHUGE`），防病态 range/step 组合爆炸；
 - `G > 8192` → `W-GRIDBIG`（**info，纯性能提示——不再分块**，v1.2 的 8192 分块机制退役）；
@@ -486,7 +490,7 @@ pdraw particle compose cb_cond_<N> at <POS> { \
 
 **形态 B —— flat 单行发射器 + `filter`（有任何运动，或谓词非 where-legal）**：
 ```
-pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译，仅纯量 RHS 写 cb_v*>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] velocity.<a> = cb_v<a>（纯量 RHS 轴）或 = <含粒子 token 的折叠 RHS 直写>（v1.3.5 路由规则）; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow false [life <L>] rate all max all burst instanced
+pdraw particle emitter cb_cond_<N> at <POS> sample grid from <fx> <fy> <fz> to <tx> <ty> <tz> step <step> filter "<pred'>" [with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0] [with variable cb_cr <cr> with variable cb_cg <cg> with variable cb_cb <cb> with variable cb_ca <a>] [with variable <cb_var_*> 0]... with variable cb_mt 0 [update { <E 翻译，仅纯量 RHS 写 cb_v*>; cb_mt = cb_mt + <speedStep>; }] [move { [color.r = cb_cr; color.g = cb_cg; color.b = cb_cb; color.a = cb_ca;] velocity.<a> = cb_v<a>（纯量 RHS 轴）或 = <含粒子 token 的折叠 RHS 直写>（v1.3.5 路由规则）; [scale = ((<destroy'>) != 0) ? 0 : 1;] }] look texture <P> color #<rrggbb|rrggbbaa> glow none [life <L>] rate all max all burst instanced
 ```
 （flat 语法核验——v1.3.2 实证修正：`src/command/emitter.ts` section 分派 L89-97、`filter` 的公式
 **必须带引号**（`filter "<expr>"`，readFormula 按带引号字符串读取；裸括号公式会报 `issue.formula`，
