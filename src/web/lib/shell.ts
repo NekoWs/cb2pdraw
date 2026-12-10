@@ -30,13 +30,10 @@ export function parseSeed(text: string): number | undefined {
   return Number.isSafeInteger(value) ? value : undefined;
 }
 
-/**
- * Status badge label for the current compile. Empty input is 待机 (standby);
- * otherwise the label reflects the error count exactly — 编译成功 with the
- * command count, or 编译失败 with the error count.
- */
+/** Status badge label for the current compile. */
 export function statusOf(source: string, errorCount: number, commandCount: number): StatusInfo {
   if (source.trim() === '') return { key: 'standby', label: '待机' };
+  if (errorCount === 0 && commandCount === 0) return { key: 'standby', label: '未生成命令' };
   if (errorCount === 0) return { key: 'pass', label: `编译成功 · ${commandCount} 条命令` };
   return { key: 'fail', label: `编译失败 · ${errorCount} 个错误` };
 }

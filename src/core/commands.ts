@@ -158,7 +158,8 @@ export function lexArgs(src: string): ArgToken[] {
           i++;
         }
       }
-      if (i < src.length) i++; // closing quote
+      if (i === src.length) throw new SyntaxError(`unterminated ${quote} string`);
+      i++; // closing quote
       tokens.push({ text, quoted: true });
       continue;
     }
@@ -176,7 +177,6 @@ export function lexArgs(src: string): ArgToken[] {
 // Line classification
 // ---------------------------------------------------------------------------
 
-const ROOT_RE = /^\/?\s*(particleex|particlex)(?=\s|$)/i;
 const PDRAW_RE = /^\/?\s*(?:pdraw|execute)(?:\s|$)/;
 
 /**
@@ -228,6 +228,12 @@ class ArgCursor {
   }
 }
 
+const DECIMAL = /^(?:[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)$/;
+
+function numberToken(tok: ArgToken): number {
+  return !tok.quoted && DECIMAL.test(tok.text) ? Number(tok.text) : NaN;
+}
+
 interface Ctx {
   line: number;
   diags: Diagnostic[];
@@ -246,9 +252,16 @@ function argErr(ctx: Ctx, msg: string): UnsupportedUnit {
 function readNumber(cur: ArgCursor, name: string, ctx: Ctx): number | UnsupportedUnit {
   const tok = cur.next();
   if (!tok) return argErr(ctx, `missing argument <${name}>`);
-  const v = Number(tok.text);
+  const v = numberToken(tok);
   if (!Number.isFinite(v)) return argErr(ctx, `argument <${name}> '${tok.text}' is not a number`);
   return v;
+}
+
+function readInteger(cur: ArgCursor, name: string, ctx: Ctx): number | UnsupportedUnit {
+  const v = readNumber(cur, name, ctx);
+  return typeof v === 'number' && !Number.isInteger(v)
+    ? argErr(ctx, `argument <${name}> must be an integer`)
+    : v;
 }
 
 function readVec3(cur: ArgCursor, name: string, ctx: Ctx): [number, number, number] | UnsupportedUnit {
@@ -256,7 +269,7 @@ function readVec3(cur: ArgCursor, name: string, ctx: Ctx): [number, number, numb
   for (let i = 0; i < 3; i++) {
     const tok = cur.next();
     if (!tok) return argErr(ctx, `missing component ${i + 1} of <${name}>`);
-    const v = Number(tok.text);
+    const v = numberToken(tok);
     if (!Number.isFinite(v)) return argErr(ctx, `component ${i + 1} of <${name}> '${tok.text}' is not a number`);
     parts.push(v);
   }
@@ -268,27 +281,28 @@ function readColor4(cur: ArgCursor, ctx: Ctx): [number, number, number, number] 
   for (let i = 0; i < 4; i++) {
     const tok = cur.next();
     if (!tok) return argErr(ctx, `missing component ${i + 1} of <color4>`);
-    const v = Number(tok.text);
+    const v = numberToken(tok);
     if (!Number.isFinite(v)) return argErr(ctx, `component ${i + 1} of <color4> '${tok.text}' is not a number`);
     parts.push(v);
   }
   return parts as [number, number, number, number];
 }
 
-/** Valid mcfunction coordinate token: `5`, `-2.5`, `.5`, `~0`, `~-1.5`, `^2`,
- *  scientific notation, optional sign after `~`/`^`. Quoted tokens never match. */
-const COORD_NUM = '(?:\\d+(?:\\.\\d*)?|\\.\\d+)(?:[eE][+-]?\\d+)?';
-const COORD_RE = new RegExp(`^(?:[~^][+-]?(?:${COORD_NUM})?|[+-]?(?:${COORD_NUM}))$`);
+// Minecraft positions include bare ~ and ^, but require decimal offsets.
+const COORD_RE = /^(?:[~^]?-?(?:\d+(?:\.\d*)?|\.\d+)|[~^])$/;
 
 function readPos3(cur: ArgCursor, ctx: Ctx): [string, string, string] | UnsupportedUnit {
   const parts: string[] = [];
   for (let i = 0; i < 3; i++) {
     const tok = cur.next();
     if (!tok) return argErr(ctx, `missing component ${i + 1} of <pos3>`);
-    if (!COORD_RE.test(tok.text)) {
+    if (tok.quoted || !COORD_RE.test(tok.text) || !Number.isFinite(Number(tok.text.replace(/^[~^]/, '')))) {
       return argErr(ctx, `component ${i + 1} of <pos3> ('${tok.text}') is not a valid coordinate`);
     }
     parts.push(tok.text);
+  }
+  if (parts.some((p) => p.startsWith('^')) && parts.some((p) => !p.startsWith('^'))) {
+    return argErr(ctx, 'local coordinates (^) must be used for all three position components');
   }
   return parts as [string, string, string];
 }
@@ -347,10 +361,15 @@ function parseCommand(raw: string, lineNo: number, diags: Diagnostic[]): ParsedU
   const familyRaw = fm[1]!;
   const family = familyRaw.replace(/-/g, '').toLowerCase();
   const rest = fm[2]!;
-  const cur = new ArgCursor(lexArgs(rest));
-
   if (SUPPORTED_FAMILIES.has(family)) {
-    return buildUnit(family, cur, ctx, body, lineNo, diags);
+    try {
+      return buildUnit(family, new ArgCursor(lexArgs(rest)), ctx, body, lineNo, diags);
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      const unit = { ...argErr(ctx, error.message), text: body };
+      diags.push({ line: lineNo, code: unit.code, severity: unit.severity, message: unit.reason });
+      return unit;
+    }
   }
   if (KNOWN_UNSUPPORTED_FAMILIES.has(family)) {
     diags.push({
@@ -429,13 +448,13 @@ function parseNormal(cur: ArgCursor, ctx: Ctx): ParsedUnit {
   if (!Array.isArray(range)) return range;
   let count = 1;
   if (!cur.done() && !cur.peek()!.quoted) {
-    const c = readNumber(cur, 'count', ctx);
+    const c = readInteger(cur, 'count', ctx);
     if (typeof c !== 'number') return c;
     count = c;
   }
   let age: number | undefined;
   if (!cur.done() && !cur.peek()!.quoted) {
-    const a = readNumber(cur, 'age', ctx);
+    const a = readInteger(cur, 'age', ctx);
     if (typeof a !== 'number') return a;
     age = a;
   }
@@ -484,7 +503,7 @@ function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
   for (let i = 0; i < 3; i++) {
     const tok = cur.next();
     if (!tok) return argErr(ctx, `missing component ${i + 1} of <range3>`);
-    if (!COORD_RE.test(tok.text)) {
+    if (tok.quoted || !(COORD_RE.test(tok.text) || DECIMAL.test(tok.text))) {
       return argErr(ctx, `component ${i + 1} of <range3> ('${tok.text}') is not a valid coordinate`);
     }
     rangeToks.push(tok.text);
@@ -499,6 +518,9 @@ function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
     };
   }
   const range = rangeToks.map((t) => Number(t)) as [number, number, number];
+  if (range.some((r) => !Number.isFinite(r) || r < 0)) {
+    return argErr(ctx, 'conditional grid extents must be finite and nonnegative');
+  }
   const predicateTok = cur.next();
   if (!predicateTok) return argErr(ctx, 'missing <expression>');
   let step = 0.1;
@@ -509,7 +531,7 @@ function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
   }
   let age: number | undefined;
   if (!cur.done() && !cur.peek()!.quoted) {
-    const a = readNumber(cur, 'age', ctx);
+    const a = readInteger(cur, 'age', ctx);
     if (typeof a !== 'number') return a;
     age = a;
   }
@@ -555,7 +577,7 @@ function tryReadVecN(cur: ArgCursor, n: number): number[] | null {
       cur.idx = save;
       return null;
     }
-    const v = Number(tok.text);
+    const v = numberToken(tok);
     if (!Number.isFinite(v)) {
       cur.idx = save;
       return null;
@@ -603,13 +625,13 @@ function parseParameterFamily(familyRaw: string, cur: ArgCursor, ctx: Ctx): Pars
   }
   let cpt = 10;
   if (tick && !cur.done() && !cur.peek()!.quoted) {
-    const c = readNumber(cur, 'cpt', ctx);
+    const c = readInteger(cur, 'cpt', ctx);
     if (typeof c !== 'number') return c;
     cpt = c;
   }
   let age: number | undefined;
   if (!cur.done() && !cur.peek()!.quoted) {
-    const a = readNumber(cur, 'age', ctx);
+    const a = readInteger(cur, 'age', ctx);
     if (typeof a !== 'number') return a;
     age = a;
   }

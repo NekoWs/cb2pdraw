@@ -5,7 +5,7 @@ Standalone TypeScript transpiler from legacy particle MOD command lines
 `/particlex` hyphenated families) to [ParticleDrawing](https://github.com/lxsgaming/VulcanCalibrator)
 `/pdraw` mcfunction command blocks.
 
-- **Spec-first**: `docs/pdraw-target-spec.md` (v1.3.5) is the source of truth.
+- **Spec-first**: `docs/pdraw-target-spec.md` (v1.3.6) is the source of truth.
   Any codegen text change goes through a spec edit + version bump + golden
   revalidation (spec §12). Diagnostic codes are stable and append-only.
 - **Deterministic**: fixed default seed `20240613`; the same input always
@@ -32,7 +32,7 @@ src/
   web/             browser workbench — pure logic in lib/, DOM wiring in
                    main.ts, theme in styles.css, Vite entry index.html
 docs/
-  pdraw-target-spec.md   the normative spec (v1.3.5)
+  pdraw-target-spec.md   the normative spec (v1.3.6)
 fixtures/
   sample.mcfunction      57-line fixture exercising every diagnostic path
 tests/                   Vitest suites (parser, expressions, codegen,
@@ -53,7 +53,7 @@ npm run build:core     # tsc → dist/             (CLI / library)
 npm run build:web      # vite build → dist-web/  (web workbench, base './')
 npm run typecheck:web  # strict DOM typecheck of src/web (no emit)
 npm run dev:web        # Vite dev server for the workbench
-npm test               # vitest run — 152 tests, 6 suites
+npm test               # Vitest
 ```
 
 The golden suite locks: unit/command counts, the exact header line,
@@ -67,7 +67,7 @@ cb2pdraw <input.mcfunction> [options]
 cb2pdraw - [options]        (read script from stdin)
 
   -o, --out <file>   write output to <file> (default: stdout)
-  --mode <mode>      'faithful' (default) or 'optimized' (reserved, identical)
+  --mode <mode>      'faithful' (default) or 'optimized' (state elimination and exact grid pruning)
   --seed <n>         deterministic seed for random() (default 20240613)
   --json             print TranspileResult JSON instead of mcfunction text
   -h, --help         show this help
@@ -93,20 +93,17 @@ npm run dev:web        # http://localhost:5173
 npm run build:web      # static site → dist-web/ (open index.html directly)
 ```
 
-- **Toolbar**: mode (`faithful`/`optimized`), seed, output-format toggle —
-  Mode A keeps the multi-line `\` continuations + `#` header
-  (ParticleViewer-readable), Mode B flattens every command to a single line
-  and strips comments — plus five built-in presets (spiral curve, velocity
-  particles, color/alpha, multi-line mixed, tick gravity), all transpiling
-  with zero errors.
-- **Input panel**: line gutter, drag-and-drop / file import, clear, line and
-  command counters.
-- **Output panel**: ~60 ms debounced highlighting (pdraw keywords,
-  `sample.*` / `time.*` / `particle.*` namespaces, numbers, comments —
-  read-only and copy-safe), Copy result / Copy & open ParticleViewer /
-  Download .mcfunction.
-- **Diagnostics drawer**: command / error / warning badges with a PASS/FAIL
-  gate; every diagnostic is clickable to jump to its source line.
+- **Toolbar**: choose a conversion mode, a deterministic seed, or a built-in
+  preset. The readable view preserves continuation markers and diagnostic
+  comments. The single-line view shows the commands used in the download.
+- **Input panel**: paste, drop, or import an `.mcfunction` file. Diagnostics
+  link back to their source lines.
+- **Output panel**: preview with ParticleViewer, copy the current format, or
+  download a Java datapack-compatible `.mcfunction` with one command per line.
+
+Optimized mode removes unused state and can prune grid layers proven unable
+to match a predicate. It preserves the original lattice for curved surfaces,
+sample-dependent expressions, and flat grids whose birth timing can change.
 
 Pure logic (formatting, highlighting, presets, compile wrapper) lives in
 `src/web/lib/` and is covered by `tests/web.test.ts` without a DOM.
@@ -131,8 +128,9 @@ semantics. Key behaviors:
   `W-UNSUPPORTED-FAMILY`, `W-GRel`, `W-DESTROY`).
 - Impossible-to-represent states are skipped with an explanatory comment
   (`W-COUNT0`, `W-REVERSE`, `W-NSTEP`, `W-GRIDHUGE`).
-- Nothing is ever emitted that ParticleViewer would reject; unsupported
-  shapes become comments, never broken commands.
+- Unsupported legacy commands become diagnostic comments. Unknown formula
+  names warn and use a zero fallback. Existing `pdraw` and `execute` lines
+  pass through, including any errors already present in those lines.
 
 ## Library use
 

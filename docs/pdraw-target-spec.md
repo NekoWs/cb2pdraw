@@ -1,6 +1,11 @@
 # cb2pdraw → `/pdraw` 代码生成规格（唯一真相文档）
 
-> 状态：v1.3.5（v1.3.5：**词法/爆发/路由/null 修正**——① §1.3 输入词法：单字符 `&`/`|` 映射为
+> 状态：v1.3.6。优化模式只移除可以证明不会命中的网格层，保留原始筛选表达式和格点坐标。读到
+> 样本索引、计数、进度、随机值等身份相关数据时保留完整网格。零位移轴和未使用的参数时间绑定可省略。
+> 无效坐标、非整数计数和未闭合引号以 `W-ARGPARSE` 跳过；未知函数以 `W-UNKNOWN-ID` 回退到 `0`。
+> 生成的单行 `.mcfunction` 命令移除前导 `/`。
+>
+> v1.3.5：**词法/爆发/路由/null 修正**——① §1.3 输入词法：单字符 `&`/`|` 映射为
 > 逻辑与/或 token（`translateExpr` 输出 `&&`/`||`）——MOD 表达式惯用单 `&` 连接谓词
 > （如 `'(abs(y-…)<0.05)&(sqrt(x^2+z^2)<8)'`），旧词法将其当未知标识符硬错；② 形态 B 模板恒定
 > `rate all max all burst instanced`——pd 文档权威的一次性爆发写法（`doc/particle-commands.md` L261），
@@ -27,7 +32,7 @@
 > `vx,vy,vz` 块版读写一律 `cb_v*` state 变量；§6.3/§7.1/§7.3/§7.4/§11-D4/D11 同步；
 > v1.3.3：输入词法（§1.3）新增单引号字符串 `'...'` 为带引号 token——MOD 表达式/元组赋值
 > 实参惯用单引号包裹（如 `'s1=t;s2=0;dis=2'`、`'i=0.1*sin(t/5);(vx,vy,vz)=(x*i,y*i,z*i)'`），单引号内
-> 不做转义处理、`\` 按字面保留；双引号行为不变；
+> 不做转义处理、`` 按字面保留；双引号行为不变；
 > v1.3.2：形态 B 改为**实证核验**的 flat 语法——各 section 以空格衔接（`;` 仅允许在
 > `{}` 块内作语句分隔），`look` 改裸键值 `look texture <P> color #rrggbb[#aa] glow false`（无 `rgb()`、
 > 无 `alpha` 字段、`glow` 仅 `true/false`，α≠1 用 8 位 hex 编码），E 颜色写入改 `move` 块逐分量
@@ -40,7 +45,7 @@
 > （§6.1/§6.3/§6.4）；③ conditional 改**原生剔除双形态**：零运动且谓词 where-legal → compose
 > `draw grid … where`（形态 A）；有任何运动 → flat 单行发射器 `sample grid … filter … move`（形态 B）；
 > scale-gate  emulation 与 TS 分块枚举**退役**，`W-GATED` 废弃（不再发出，目录保留），`W-GRIDBIG` 改纯性能提示。
-> v1.2：以 ParticleViewer headless 校验门实证修正发射器块版式——每语句行末 `;`、单一 ` \` 续行、
+> v1.2：以 ParticleViewer headless 校验门实证修正发射器块版式——每语句行末 `;`、单一 ` ` 续行、
 > 末尾裸 `}`（无分号）；pos 写入改逐分量；速度链改 `initial.pos.*` + sqrt/pow 距离规范形；PASSTHROUGH
 > 函数集收窄；`initial` 绑定 `initial.pos`；gate frame 行从速度链中提出；tick 速度 RHS 修正；
 > 条件网格派生量补 `let`。）
@@ -52,7 +57,7 @@
 > 红线（不可协商）：
 > - `D:\Backup\IDEA Projects\ParticleDrawing` 与 `D:\Backup\WebstormProjects\ParticleViewer` **严格只读**；
 >   只允许读取源码与以只读方式运行 ParticleViewer 的 headless 校验器。
-> - 本工程所有新文件只位于 `D:\Backup\WebstormProjects\cb2pdraw\`。
+> - 本工程所有新文件只位于 `D:\Backup\WebstormProjects\cb2pdraw`。
 > - 翻译必须基于解析后的语义单元（IR），**禁止**对原始命令行做正则字符串替换。
 
 ---
@@ -62,7 +67,7 @@
 - 输入：legacy 粒子模组命令块（ColorBlock/AnotherColorBlock 的 `/particleex`，ExParticle 的
   `/particlex`），一命令一行，可带前导 `/` 与 `#` 注释。
 - 输出：ParticleDrawing `/pdraw` 命令（默认 mode=`faithful`），逐单元生成。三种物理形态：
-  块版发射器（多行，` \` 续行 + 末尾裸 `}`，§7.1/§7.2/§7.4）、compose 块（多行，§7.3 形态 A）、
+  块版发射器（多行，` ` 续行 + 末尾裸 `}`，§7.1/§7.2/§7.4）、compose 块（多行，§7.3 形态 A）、
   flat 单行发射器（单物理行，§7.3 形态 B）。
 - 分层：`src/core/`（纯 TS，无 Node/DOM，可被静态页面复用）、`src/cli/`（薄 CLI）、
   `src/web/`（占位）。分词 → 解析 → IR → codegen 四段分离；诊断全程携带行号。
@@ -72,7 +77,7 @@
 ## 1. 输入命令的词法与子命令归一化
 
 ### 1.1 行切分
-- 按行处理（`.mcfunction` 语义：一行一个命令；`\` 续行在本工具的**输入**中不支持，
+- 按行处理（`.mcfunction` 语义：一行一个命令；`` 续行在本工具的**输入**中不支持，
   出现即诊断 `W-CONT` 并按整行处理）。
 - 前导空白与可选 `/` 无意义：`/particleex ...` ≡ `particleex ...`。
 - `#` 开头行为纯注释，原样保留到输出头部注释区（不改写、不解释）。
@@ -100,8 +105,8 @@
 | `groupclear` `groupremove` `groupchange` `clearparticle` `clearcache` `cleargroup` | 运行时组/缓存变更 | ✘ |
 
 ### 1.3 _argument 词法
-- Token 以空白分割；双引号字符串 `"..."`（内部 `\"` `\\` 转义）为单 token，去引号后作为
-  string 实参；单引号字符串 `'...'`（内部**无**转义，`\` 按字面保留）同为单 token 并去引号——
+- Token 以空白分割；双引号字符串 `"..."`（内部 `\"` `\` 转义）为单 token，去引号后作为
+  string 实参；单引号字符串 `'...'`（内部**无**转义，`` 按字面保留）同为单 token 并去引号——
   MOD 表达式/元组赋值实参惯用单引号包裹；其余为裸 token。数字按 JS `Number()` 解析（支持 `1e3`、`-0.5`、`.5`）。
 - `pos`/`at` 坐标：恰好 3 个 token，**逐 token 原样透传**（数字、`~`、`~1`、`^` 等均可），
   仅当需要参与编译期计算（如 conditional 网格）时把非 `~`/`^` 的 token 解析为 double；
@@ -197,7 +202,7 @@ pdraw particle emitter <name> at <x> <y> <z> {
   dot cross rotateY rotateZ rand hash vec vec2 vec3 vec4 color rgb`；`log` 为自然对数
   （与 Java `Math.log` 一致，直接映射）；`rand(seed)` 为 mulberry 确定性随机；
   `hash(seed,salt)` → [0,1)；成员访问 `.x/.y/.z/.length`（数组/vec）。
-- 文件续行格式（实证 shape-probe）：除最后一行外每行**恰好一个** ` \` 结尾（校验器
+- 文件续行格式（实证 shape-probe）：除最后一行外每行**恰好一个** ` ` 结尾（校验器
   `splitCommands` 以空格连接续行行）；块体最后一行是裸 `}`——**无分号、无续行**
   （`}；` 结尾报 `issue.unexpected` "Unexpected argument"）；`#` 注释只能在命令外顶层。
 
@@ -292,8 +297,7 @@ batch/static 默认路径（§7.1/§7.2/§7.4）
   `W-UNKNOWN-ID`（每名字告警一次）。v1.2 及之前的“原样透传”废止——透传裸名会使校验器
   硬失败（`Could not parse the formula near “r”` 类错误）；`0` 回退保证输出 100% 可校验。
 - **内置/legacy 名原样透传**（不绑定、不告警）：
-  - 固定常量：`PI, E, TAU, HALF_PI, QUARTER_PI, DEG2RAD, RAD2DEG, true, false, undefined, this, when`
-    及 `__pd*` 引擎内部名；
+  - 固定常量：`PI, E, TAU, HALF_PI, QUARTER_PI, DEG2RAD, RAD2DEG, true, false`；
   - 数学常量：`math.pi / math.e / math.tau / math.halfPi / math.quarterPi / math.deg2rad / math.rad2deg`；
   - 配方别名：`sample.ordinal / sample.count / sample.u`、`time.ms / time.s / time.deltaTicks`、
     `particle.ageTicks / particle.lifeTicks / particle.progress / particle.scale / particle.glow / particle.light`；
@@ -386,8 +390,7 @@ conditional 家族 → flat `update`，§7.3 形态 B，**作用域更窄**，�
 pdraw particle emitter cb_normal_<N> at <POS> {
     emit burst count <N_count>; \
     life <L>; \                              // 规则见下；age==0 时省略本行
-    init { let cb_ox = <gauss(dx,i,s1)>; let cb_oy = <gauss(dy,i,s2)>; let cb_oz = <gauss(dz,i,s3)>;
-           pos.x = pos.x + cb_ox; pos.y = pos.y + cb_oy; pos.z = pos.z + cb_oz; }; \
+    init { pos.<axis> = pos.<axis> + <gauss(std, sample.index, seed)>; }; \
     [speedExpression 存在：]
     state { [cb_vx = 0; cb_vy = 0; cb_vz = 0;] cb_dx = 0; cb_dy = 0; cb_dz = 0;
             [cb_var_<name>_<ver> = 0;] [cb_mt = 0;] }; \
@@ -402,7 +405,8 @@ pdraw particle emitter cb_normal_<N> at <POS> {
     look { texture <P>; color = rgb(<r>, <g>, <b>); alpha = <a>; glow none; };
 }
 ```
-- `gauss(std, i, salt) = sqrt(-2 * ln(rand((i)*7919 + salt) + 1e-12)) * cos(2 * PI * rand((i)*7919 + salt+1)) * std`
+- `gauss(std, i, salt) = sqrt(-2 * ln(max(rand(i*7919 + salt), 1e-12))) * cos(2 * PI * rand(i*7919 + salt+1)) * std`。
+  每轴使用 `seed + 2*axisIndex`，标准差为 `0` 的轴省略写入。
   （Box-Muller；salt = 轴序号+1；std==0 的分量省略该 let，对应逐分量行写常量 0——
   三条 `pos.<a> = pos.<a> + ...` 行恒在，D13）。
 - `count == 0` → 跳过整条命令 + `W-COUNT0`（注释保留原命令）。
@@ -441,15 +445,19 @@ v1.3 起 conditional 不再用“全生成 + scale-gate 隐藏”模拟（§11-D
 不再分块**——网格枚举完全交给引擎原生采样；每条 conditional 恰好生成**一个**命令。
 按运动与谓词合法性选择两种形态：
 
-**网格对齐（两形态通用）**：MOD 枚举 `cx = -rx + kx*step`，`kx ∈ [0, nx-1]`，
-`nx = 2*floor(|rx|/step + 1e-9) + 1`（y、z 同理，x 最快）。目标网格用**对齐端点**：
-`from_i = -range_i`，`to_i = -range_i + (nx_i - 1) * step`。引擎单元数公式
-`floor((to-from)/step + 1e-9) + 1`（核验：`src/command/emitter.ts` `readSample` L503-513）
-≡ `nx_i`；直接用 `+range_i` 作上端点在 `frac(range/step) ≥ 0.5` 时与 MOD 不一致，禁止。
+**网格对齐（两形态通用）**：MOD 从 `-range` 开始逐步推进至 `+range`，
+每轴以 `floor(2*range/step + 1e-9) + 1` 估算单元数，x 最快。目标命令以相同起点和步长
+枚举，终点对齐到最后一个格点，保留浮点精度。优化模式可在以下条件下裁去空层：
+`abs(axis - 常数) < eps`（含 `<=`）只命中单一格点层、表达式不观察样本身份、
+而且裁剪不会合并跨 tick 的 flat 爆发。输出保留原谓词与原格点的坐标。曲面继续逐格采样。
 总单元数 `G = ∏ nx_i`：
 - `G > 10,000,000` → 拒绝该命令（原行注释 + `W-GRIDHUGE`），防病态 range/step 组合爆炸；
 - `G > 8192` → `W-GRIDBIG`（**info，纯性能提示——不再分块**，v1.2 的 8192 分块机制退役）；
 - 相对坐标（`~`）参与网格计算 → `W-GRel`：无法定 bounds → 整条降级为注释 + warning。
+
+flat 速度表达式中，先赋值后读取的局部量按语句顺序代入当前粒子的公式。
+只有在首次赋值前读取的局部量需要发射器状态槽。会抛出域错误的子表达式留在原谓词分支内，
+避免被 eager `let` 提前求值。
 
 **谓词翻译 `<pred'>`（两形态共用规则）**：按 §6.2 静态表绑定——形态 A 坐标 →
 `sample.pos.x/y/z` 成员访问、`dis → sqrt(pow(sample.pos.x,2)+pow(sample.pos.y,2)+pow(sample.pos.z,2))`、
@@ -503,7 +511,7 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
   远超预览/校验窗口）违背该语义且导致 ParticleViewer 渲染空屏；`rate all max all` 使种子集
   每 tick 全量尝试、burst 在 ceil(G/limit) tick 内完成。实证：337k 格 Sombrero 波纹
   （20,069 存活粒子/65,536 上限）validate ok + 双帧渲染随时间演化。
-- **单物理行**：ParticleViewer 的 mcfunction 读取器把 ` \` 续行拼接为一条逻辑命令；单行命令
+- **单物理行**：ParticleViewer 的 mcfunction 读取器把 ` ` 续行拼接为一条逻辑命令；单行命令
   无需续行。golden 语法测试对该形态按正则精确豁免（以 `pdraw particle emitter` 开头、
   `burst <mode>` 结尾的单行）。
 - **静态速度**（无 speedExpression，speed3 非全 0）：`move` 内联 speed3 逐轴常量
@@ -621,7 +629,7 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 | `W-PID` | warning | 命名空间非 minecraft | 存在性待校验 |
 | `W-GROUP` | warning | 生成带 group 实参 | 运行时无组登记 |
 | `W-GROUPMUT` | warning | group change/clear/remove、clearparticle、clearcache | 无 /pdraw 等价物 |
-| `W-UNKNOWN-ID` | warning | 表达式标识符在当前作用域无绑定 | **读取** → 编译期常量 `0`（每名字告警一次；v1.3 收窄：不再原样透传，透传会使校验器硬失败；覆盖“从未赋值”与“目标作用域不含该绑定”两种情形，§6.1/§7.3）；**写入** → `cb_var` 降级不告警（§6.3）；unknown 函数调用仍原样输出 + 告警（§11-D12） |
+| `W-UNKNOWN-ID` | warning | 表达式标识符在当前作用域无绑定 | **读取** → 编译期常量 `0`（每名字告警一次；v1.3 收窄：不再原样透传，透传会使校验器硬失败；覆盖“从未赋值”与“目标作用域不含该绑定”两种情形，§6.1/§7.3）；**写入** → `cb_var` 降级不告警（§6.3）；未知函数调用同样告警并回退到 `0`（§11-D12） |
 | `W-TUPLE-ARITY` | warning | 元组分量数不匹配 | 最短配对 |
 | `W-REC-X` 等 | warning | 速度表达式写只读/记录字段 | 写入被忽略 |
 | `W-RO-T` | warning | 速度表达式写 t | 忽略 |
@@ -630,7 +638,7 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
 | `W-RGBA-IGNORED` | info | 非 rgba 家族写了颜色字段 | 颜色仍用头部色 |
 | `W-RANDOM` | info | 使用 random() | 已种子化（每文件一次） |
 | `I-PASSTHROUGH` | info | 行本身是 pdraw/execute 命令 | 原样透传 |
-| `W-CONT` | warning | 输入含 `\` 续行 | 按整行处理 |
+| `W-CONT` | warning | 输入含 `` 续行 | 按整行处理 |
 | `W-ARGTAIL` | warning | 尾部多余 token | 忽略并列出 |
 | `W-POSARITY` | warning | 坐标 token ≠ 3 | 跳过命令 |
 
@@ -654,15 +662,14 @@ L226-230——裸 `none` 不被消费 → 后续 token 悬空硬错）；颜色�
    - **conditional 形态 B**：有运动（静态速度内联 `move`；动态速度 `with variable` +
      `update` + `burst instanced` 收尾）→ flat 单行 `sample grid … filter`，无 `cb_keep`。
 2. **CLI**：`cb2pdraw <input.mcfunction> [-o output.mcfunction] [--mode faithful|optimized]
-   [--json]`；stdin 支持（`-` 或无文件参数）；`--mode optimized` 目前等价 faithful
-   （不做假优化，输出头注释注明）。
+   [--json]`；stdin 支持（`-` 或无文件参数）；`--mode optimized` 启用状态精简及无损单层网格裁剪。
 3. **集成校验（非协商，真实重跑）**：对**每个**生成的 `.mcfunction`（golden fixture 输出、
    `probes/` 全部探针、回归用例输出）在 ParticleViewer 目录真实运行 headless 校验器：
    `npm run --silent validate -- --command-file "<绝对路径>"`（单行 JSON：
    `{"ok":true}` / `{"ok":false,"error":{...}}`，失败 exit 1；输出噪声大时管道
    `Select-Object -Last N` 取尾行）。要求 **100% `{"ok":true}` + exit 0**
    （`drawCount: 0` 是正常态——validate-only 不展开粒子）。校验流程：
-   a. 形状探针先行：`probes/shape-probe.txt` 覆盖实证点——头部 `{` / 单一 ` \` /
+   a. 形状探针先行：`probes/shape-probe.txt` 覆盖实证点——头部 `{` / 单一 ` ` /
       每语句 `;` / 末尾裸 `}` / 逐分量 pos 写入 / init `let` / state 裸赋值 /
       init-let 与 state 变量同名冲突 / 三元式 / `%` `floor` `atan2` `dt` `PI`
       `rand(seed)` `ln` / look 词 / stream+state+tick+frame——任何一项失败即修正

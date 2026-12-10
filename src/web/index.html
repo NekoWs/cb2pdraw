@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#121318" />
+  <meta name="theme-color" content="#111216" />
   <meta name="description" content="把遗留 MOD 粒子指令（/particleex、/particlex）实时转译为 ParticleDrawing /pdraw 指令，支持忠实与优化两种编译模式。" />
   <title>cb2pdraw · MOD 粒子指令转译器</title>
   <link rel="stylesheet" href="/styles.css" />
@@ -21,13 +21,13 @@
       </div>
       <h1>cb2pdraw</h1>
       <div class="brand-divider" aria-hidden="true"></div>
-      <p class="brand-context">MOD 粒子指令 → /pdraw 转译器</p>
+      <p class="brand-context">MOD 粒子指令转译器</p>
     </div>
-
-    <nav class="toolbar" aria-label="编译控制">
+  </header>
+  <div class="toolbar" role="group" aria-label="编译控制">
       <div class="field">
-        <span class="field-label">模式</span>
-        <select id="mode-select" title="忠实：逐形状暴力网格，字节级忠实还原；优化：常量折叠 + CSE + 安全表面裁剪">
+        <label class="field-label" for="mode-select">模式</label>
+        <select id="mode-select" title="优化模式合并重复计算，仅裁剪确认安全的单层网格">
           <option value="faithful" selected>忠实模式</option>
           <option value="optimized">优化模式</option>
         </select>
@@ -36,8 +36,8 @@
       <div class="field field-format" role="group" aria-label="输出格式">
         <span class="field-label">格式</span>
         <div class="segmented" id="format-toggle">
-          <button type="button" data-format="A" class="active" title="多行输出：保留 `#` 溯源注释与 `\` 续行">A · 多行</button>
-          <button type="button" data-format="B" title="单行输出：剥离注释、合并续行，可直接粘贴进数据包">B · 单行</button>
+          <button type="button" data-format="A" class="active" aria-pressed="true">多行</button>
+          <button type="button" data-format="B" aria-pressed="false">单行</button>
         </div>
       </div>
 
@@ -47,7 +47,7 @@
       </div>
 
       <div class="seed-control" id="seed-control">
-        <button type="button" id="seed-btn" class="seed-trigger" aria-haspopup="dialog" aria-expanded="false"
+        <button type="button" id="seed-btn" class="seed-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="seed-popover"
           title="设置 random() 的随机种子">
           <span class="seed-trigger-label">随机种子</span>
           <span class="seed-value" id="seed-value">20240613</span>
@@ -55,17 +55,17 @@
         </button>
         <div class="popover" id="seed-popover" role="dialog" aria-label="随机种子" hidden>
           <div class="popover-title">随机种子</div>
-          <label class="popover-label" for="seed-input">seed 整数</label>
-          <input id="seed-input" type="number" step="1" value="20240613" />
-          <p class="popover-hint">random() 以此种子生成确定性伪随机序列；相同种子 + 相同输入 = 相同输出，便于复现与调试。</p>
+          <label class="popover-label" for="seed-input">整数</label>
+          <input id="seed-input" type="text" inputmode="numeric" value="20240613" aria-describedby="seed-hint seed-error" />
+          <p class="popover-hint" id="seed-hint">相同的种子和输入会生成相同的随机序列。</p>
+          <p class="popover-hint field-error" id="seed-error" hidden>请输入 −9007199254740991 至 9007199254740991 之间的整数。</p>
           <div class="popover-actions">
             <button type="button" id="seed-reset" class="btn btn-ghost">恢复默认</button>
             <button type="button" id="seed-apply" class="btn btn-accent">应用</button>
           </div>
         </div>
       </div>
-    </nav>
-  </header>
+  </div>
 
   <main class="workspace">
     <section class="panel input-panel" aria-label="源码输入">
@@ -78,7 +78,7 @@
       </div>
       <div class="editor-shell" id="editor-shell">
         <div class="gutter" id="gutter" aria-hidden="true"></div>
-        <textarea id="input" spellcheck="false" autocomplete="off" autocapitalize="off"
+        <textarea id="input" aria-label="MOD 粒子指令源码" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="off"
           placeholder="把 .mcfunction 文件拖进来，或逐行输入 MOD 指令…&#10;/particleex normal flame 0 5 0 1 1 1 1 0 0 0 0.2 0.2 0.2 30 40"></textarea>
         <div class="drop-veil" id="drop-veil" hidden>松开以导入文件</div>
       </div>
@@ -94,32 +94,36 @@
         <h2>输出 <span class="panel-sub">/pdraw mcfunction</span></h2>
         <div class="panel-actions">
           <button type="button" id="copy-btn" class="btn btn-accent" title="把转译结果复制到剪贴板">复制结果</button>
-          <button type="button" id="viewer-btn" class="btn" title="复制结果并打开 ParticleViewer 在线预览">预览 ↗</button>
-          <button type="button" id="download-btn" class="btn" title="下载为 .mcfunction 文件">下载 .mcfunction</button>
+          <button type="button" id="viewer-btn" class="btn" title="在 ParticleViewer 中预览">预览 ↗</button>
+          <button type="button" id="download-btn" class="btn" title="下载可用于数据包的单行 .mcfunction 文件">下载 .mcfunction</button>
         </div>
       </div>
       <div class="output-shell" id="output-shell">
         <div class="gutter" id="output-gutter" aria-hidden="true"></div>
-        <div class="output-scroll" id="output-scroll">
-          <pre id="output" tabindex="0" aria-label="转译输出"></pre>
+        <div class="output-scroll" id="output-scroll" tabindex="0" aria-label="转译输出">
+          <pre id="output"></pre>
         </div>
       </div>
       <div class="panel-foot output-foot">
         <span id="output-line-counter">0 行</span>
-        <span class="panel-sub">格式随上方开关切换 · 点击诊断可跳转源码</span>
+        <span class="panel-sub">下载为数据包单行格式</span>
       </div>
     </section>
   </main>
 
   <section class="drawer" id="drawer" aria-label="诊断">
-    <div class="badges" id="badges">
-      <span class="badge" id="badge-commands">0 条命令</span>
-      <span class="badge badge-error" id="badge-errors">0 个错误</span>
-      <span class="badge badge-warning" id="badge-warnings">0 个警告</span>
-      <span class="badge badge-pass standby" id="badge-pass">待机</span>
+    <div class="drawer-head">
+      <h2>诊断</h2>
+      <div class="badges" id="badges">
+        <span class="badge" id="badge-commands">0 条命令</span>
+        <span class="badge badge-error" id="badge-errors">0 个错误</span>
+        <span class="badge badge-warning" id="badge-warnings">0 个警告</span>
+        <span class="badge badge-pass standby" id="badge-pass" role="status">待机</span>
+      </div>
     </div>
     <ul class="diag-list" id="diag-list"></ul>
   </section>
+  <p class="notice" id="notice" role="status"></p>
 
   <script type="module" src="/main.ts"></script>
 </body>

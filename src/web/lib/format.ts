@@ -37,7 +37,7 @@ export function toSingleLine(text: string): string {
 
   const flush = (): void => {
     if (pending !== null) {
-      out.push(pending.replace(/\s+$/, ''));
+      out.push(pending.replace(/^\/\s*/, '').trimEnd());
       pending = null;
     }
   };

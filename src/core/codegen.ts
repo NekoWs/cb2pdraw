@@ -19,10 +19,9 @@ import { DIAG, type Diagnostic } from './diagnostics.js';
 import { clampInt, fmt, identSafe } from './format.js';
 import {
   COLOR_FIELDS,
-  PASSTHROUGH_CALLS,
+  MOD_FIELDS,
   collectIds,
   ExprParseError,
-  hasNonsimplifiableCall,
   hasRandom,
   RECORD_ONLY_FIELDS,
   VELOCITY_FIELDS,
@@ -50,10 +49,7 @@ export interface EmitOptions {
   maxTick: number;
   /** "immortal" life approximation for age < 0 (spec §7.5). */
   maxLife: number;
-  /** Emission strategy (benchmark §4): 'faithful' keeps the brute-force 3D
-   *  sample grid; 'optimized' additionally collapses an explicit thin-surface
-   *  predicate `abs(<axis> - f(<other axes>)) < eps` (eps ≤ step·0.55) onto a
-   *  2D grid + exact birth-time `spawn { pos.<axis> = f(...) }` write. */
+  /** Enable state elimination and provably safe grid-layer pruning. */
   mode?: 'faithful' | 'optimized';
 }
 
@@ -102,6 +98,8 @@ const GRID_HARD_CELLS = 10_000_000;
 /** Native `where`-culling cap for compose form A (composition selection
  *  limit, spec §7.3): G above this (but ≤ GRID_HARD_CELLS) → flat form B. */
 const COMPOSE_CELLS_MAX = 1_048_576;
+// ParticleViewer caps flat-emitter birth attempts per tick, even with rate all.
+const FLAT_BIRTHS_PER_TICK = 65_536;
 
 /** Engine (pdraw) inputs passed through verbatim when unbound (spec §6.2).
  *  NOTE: `initial` is NOT a standalone engine variable (Kotlin inputVectors:
@@ -110,13 +108,13 @@ const ENGINE_INPUTS = new Set(['i', 'dt', 'pos', 'color']);
 /** Built-in/legacy names passed through verbatim with no warning (spec §6.1
  *  v1.3, verified against ParticleViewer `7a26b02` formula scope chain +
  *  ParticleDrawing `4dbb2a59`). Fixed constants and deprecated-but-accepted
- *  legacy bare reads; `__pd*` engine internals are prefix-matched in makeCtx.
+ *  legacy bare reads.
  *  Member aliases (`math.pi`, `sample.*`, `time.*`, `particle.*`) need no
  *  entry: the MOD expression parser has no member/dotted nodes, so they can
  *  never arise from cb2pdraw sources. */
 const BUILTIN_PASSTHROUGH = new Set([
   'PI', 'E', 'TAU', 'HALF_PI', 'QUARTER_PI', 'DEG2RAD', 'RAD2DEG',
-  'true', 'false', 'undefined', 'this', 'when',
+  'true', 'false',
   'n', 'u', 't', 'age', 'life', 'progress', 'time',
 ]);
 /** Namespace migration (benchmark §6, BOTH modes): bare builtin aliases read
@@ -373,11 +371,11 @@ function assembleEmitter(
   const bodyLines: string[] = [
     `pdraw particle emitter ${name} at ${posTokens[0]} ${posTokens[1]} ${posTokens[2]} {`,
   ];
-  for (const l of topLevel) bodyLines.push(stmt(l));
+  for (const l of topLevel) bodyLines.push(`  ${stmt(l)}`);
   for (const phase of nonEmpty) {
-    bodyLines.push(`${phase.header} {`);
-    for (const l of phase.body) bodyLines.push(stmt(l));
-    bodyLines.push('};');
+    bodyLines.push(`  ${phase.header} {`);
+    for (const l of phase.body) bodyLines.push(`    ${stmt(l)}`);
+    bodyLines.push('  };');
   }
   bodyLines.push('}');
   return bodyLines.map((line, i) =>
@@ -413,18 +411,17 @@ function makeCtx(
       // Built-in/legacy passthrough (spec §6.1 v1.3): no binding, no warning,
       // verbatim output. Only reached without a more specific binding above
       // (§6.2 field table and §6.3 statement-table bindings win first).
-      if (name.startsWith('__pd') || BUILTIN_PASSTHROUGH.has(name)) return name;
+      if (BUILTIN_PASSTHROUGH.has(name)) return name;
       return undefined;
     },
     unknownId: (name: string): void => {
       // v1.3: warn once per NAME per command (spec §6.1/§8). Identifier reads
-      // degrade to compile-time `0` in translateExpr; unknown function calls
-      // are still emitted verbatim (spec §11-D12) — the message distinguishes.
+      // and unsupported calls degrade to compile-time `0` in translateExpr.
       const key = `${DIAG.UNKNOWN_ID}|${name}`;
       if (once.has(key)) return;
       once.add(key);
       const msg = name.endsWith('()')
-        ? `unknown function '${name}' emitted verbatim (engine may reject)`
+        ? `unknown function '${name}' has no target equivalent; emitted as 0`
         : `unknown identifier '${name}' has no binding in target scope; emitted as 0`;
       pushDiag(diags, lineNo, DIAG.UNKNOWN_ID, 'warning', msg);
     },
@@ -910,29 +907,19 @@ function translateSpeedChain(input: SpeedChainInput): SpeedChainResult {
 // ---------------------------------------------------------------------------
 
 /** Gaussian offset lets per spec §7.1 (salt = axis index; std==0 → literal 0). */
-function gaussInitLines(unit: NormalUnit): string[] {
+function gaussInitLines(unit: NormalUnit, seed: number): string[] {
   const stds: [number, number, number] = unit.range;
-  const lets: string[] = [];
-  const comps: string[] = [];
+  if (stds.every((std) => std === 0)) return [];
+  const lines = ['let cb_seed = sample.index * 7919;'];
   stds.forEach((std, idx) => {
-    if (std === 0) {
-      comps.push('0');
-      return;
-    }
-    const salt = idx + 1;
-    const name = `cb_o${AXIS_NAMES[idx]}`;
-    comps.push(name);
-    lets.push(
-      `let ${name} = sqrt(-2 * ln(rand((sample.index) * 7919 + ${salt}) + 1e-12)) * cos(2 * PI * rand((sample.index) * 7919 + ${salt + 1})) * ${fmt(std)};`,
+    if (std === 0) return;
+    const salt = seed + 2 * idx;
+    const axis = AXIS_NAMES[idx]!;
+    lines.push(
+      `pos.${axis} = pos.${axis} + sqrt(-2 * ln(max(rand(cb_seed + ${fmt(salt)}), 1e-12))) * cos(2 * PI * rand(cb_seed + ${fmt(salt + 1)})) * ${fmt(std)};`,
     );
   });
-  // Componentwise pos writes (spec §7.1/§11-D13, probe-validated in init and
-  // frame): always three lines; std==0 axes write the constant 0.
-  stds.forEach((_std, idx) => {
-    const axis = AXIS_NAMES[idx];
-    lets.push(`pos.${axis} = pos.${axis} + ${comps[idx]};`);
-  });
-  return lets;
+  return lines;
 }
 
 function emitNormal(
@@ -975,7 +962,7 @@ function emitNormal(
   });
   const life = lifeLines(unit.age, lineNo, diags, opts, once);
   const phases: Phase[] = [
-    { header: 'init', body: gaussInitLines(unit) },
+    { header: 'init', body: gaussInitLines(unit, opts.seed) },
   ];
   if (speedRes.stateLines.length > 0) phases.push({ header: 'state', body: speedRes.stateLines });
   if (speedRes.tickLines.length > 0) phases.push({ header: 'tick', body: speedRes.tickLines });
@@ -1062,7 +1049,7 @@ function emitParameter(
     ['life', 'life'],
   ]);
 
-  const initLines: string[] = [`let cb_t = ${fmt(unit.begin)} + ${fmt(unit.step)} * sample.index;`];
+  const initLines: string[] = [];
   let wrotePos = false;
   let wrotePolar = false;
   let colorWritten = false;
@@ -1111,7 +1098,8 @@ function emitParameter(
   // pos writes (spec §11-D13, probe-validated).
   if (!polar && wrotePos) {
     for (const axis of AXIS_NAMES) {
-      initLines.push(`pos.${axis} = pos.${axis} + (${reads.get(axis) ?? '0'});`);
+      const value = reads.get(axis) ?? '0';
+      if (value !== '0') initLines.push(`pos.${axis} = pos.${axis} + (${value});`);
     }
   }
   if (polar && wrotePolar) {
@@ -1138,6 +1126,9 @@ function emitParameter(
       'info',
       'color writes in parameter expression ignored for non-rgba family (header color used)',
     );
+  }
+  if (initLines.some((line) => /\bcb_t\b/.test(line))) {
+    initLines.unshift(`let cb_t = ${fmt(unit.begin)} + ${fmt(unit.step)} * sample.index;`);
   }
 
   // initColor for speed-expr reads: expression-written components win.
@@ -1180,10 +1171,9 @@ function emitParameter(
   if (speedRes.frameLines.length > 0) phases.push({ header: 'frame', body: speedRes.frameLines });
   phases.push({ header: 'look', body: lookBody(particle, rgba ? undefined : (unit.color ?? [1, 1, 1, 1])) });
 
-  const cpt = clampRate(unit.cpt, lineNo, diags, once);
   const life = lifeLines(unit.age, lineNo, diags, opts, once);
   const topLevel = unit.tick
-    ? [`emit stream rate ${cpt} max ${n}`, ...life]
+    ? [`emit stream rate ${clampRate(unit.cpt, lineNo, diags, once)} max ${n}`, ...life]
     : [`emit burst count ${n}`, ...life];
   const lines = assembleEmitter(
     `cb_${unit.family}_${lineNo}`,
@@ -1197,6 +1187,7 @@ function emitParameter(
 /** Comparison operators (top-level): a predicate already comparing is
  *  emitted as-is, without the truthiness wrap (spec §7.3 L400-401). */
 const COMPARISON_OPS = new Set(['==', '!=', '<', '>', '<=', '>=']);
+const DYNAMIC_PREDICATE_NAMES = ['t', 'time', 'dt', 'progress', 'pos', 'color', 'initial'];
 
 /** Predicate shape per spec §7.3: top-level comparison → translated verbatim;
  *  any other shape wrapped in a `!= 0` truthiness test. */
@@ -1335,8 +1326,7 @@ function isConstantRhs(rhs: string): boolean {
 // ---------------------------------------------------------------------------
 // Common subexpression elimination (benchmark §3): string-level greedy lift
 // of repeated balanced `(...)` groups into one `let { … }` section, run on
-// the FINAL translated strings (predicate + move/update RHS + surface
-// formula) so bindings, diagnostics and random consumption are all already
+// the final translated predicate and move/update formulas so bindings and diagnostics are already
 // resolved.
 // Flat-emitter ONLY (emitConditionalFlat is the sole call site): the block/
 // static translators emit straight-line `let` chains whose statements are
@@ -1420,22 +1410,16 @@ function nodeEstimate(body: string): number {
   return (leaves?.length ?? 0) + (ops?.length ?? 0);
 }
 
-/** Calls that must never be duplicated by CSE (non-deterministic or
- *  unbounded-magnitude); the deterministic whitelist is PASSTHROUGH minus
- *  these. */
-const CSE_BLOCKED_CALLS = new Set(['random', 'rand', 'hash', 'noise', 'fbm']);
-const CSE_DETERMINISTIC_CALLS = new Set(
-  [...PASSTHROUGH_CALLS].filter((n) => !CSE_BLOCKED_CALLS.has(n)),
-);
+// Flat lets are eager. Keep domain-sensitive operators and calls such as
+// sqrt out of lets so they stay behind their original predicate guards.
+const EAGER_SAFE_CALLS = new Set(['abs', 'atan', 'atan2', 'ceil', 'cos', 'floor', 'max', 'min', 'round', 'sign', 'sin']);
 
-/** True when every call name in s is on the deterministic passthrough
- *  whitelist. Unknown calls pass through verbatim and are rejected here too
- *  (their engine rejection stays visible; they must not be duplicated). */
-function deterministicText(s: string): boolean {
+function safeToLift(s: string): boolean {
+  if (/[/%^]/.test(s)) return false;
   const re = /[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(s)) !== null) {
-    if (!CSE_DETERMINISTIC_CALLS.has(m[0]!)) return false;
+    if (!EAGER_SAFE_CALLS.has(m[0]!)) return false;
   }
   return true;
 }
@@ -1470,7 +1454,7 @@ function applyCSE(pool: string[], allowParticleLets: boolean): Array<[string, st
       ([body, n]) =>
         n >= 2 &&
         nodeEstimate(body) >= 3 &&
-        deterministicText(body) &&
+        safeToLift(body) &&
         !/\bcb_/.test(body) &&
         (allowParticleLets || !usesParticleToken(body)),
     )
@@ -1512,155 +1496,74 @@ function applyCSE(pool: string[], allowParticleLets: boolean): Array<[string, st
   return lifted.map((l): [string, string] => [l.name, l.body]);
 }
 
-// ---------------------------------------------------------------------------
-// Surface-cut detection (benchmark §4, `optimized` mode only): a predicate
-// conjunct `abs(<axis> - f(<other axes>)) < eps` with a small positive eps
-// describes an explicit 2D surface embedded in the 3D sample grid. Collapsing
-// the grid along <axis> (from == to == 0) and writing `pos.<axis> = f(...)`
-// at birth would make the surviving conjunct re-evaluate to `abs(0) < eps` —
-// true — leaving the column grid UNFILTERED (Bug 1). Fix: the vacuous
-// conjunct is REPLACED at the AST level (see the clip splice in
-// emitConditional) by the boundary clip `from <= f(...) <= to` over the
-// ORIGINAL axis range, so columns whose f falls outside the sampled grid are
-// culled at birth while crest columns (f exactly on a range edge) survive.
-// `spawn { pos.<axis> = … }` is validator-proven legal output-field syntax
-// (emitter.ts setOutput birth phase; formulaNames includes pos).
-// ---------------------------------------------------------------------------
-
-interface SurfaceCut {
-  axisIndex: 0 | 1 | 2;
-  axisName: 'x' | 'y' | 'z';
-  /** The surface formula f, in source identifiers (x/y/z); translated later
-   *  in the predicate context where x/y/z bind to pos.x/pos.y/pos.z. */
-  f: Expr;
-  /** Index of the matched conjunct in the flattened top-level conjunction —
-   *  the splice target for the Bug-1 boundary clip. */
-  conjIndex: number;
+interface GridAxis {
+  n: number;
+  from: number;
+  to: number;
 }
 
-const AXIS_INDEX: ReadonlyMap<string, 0 | 1 | 2> = new Map([
-  ['x', 0],
-  ['y', 1],
-  ['z', 2],
+function gridAxis(radius: number, step: number): GridAxis {
+  const span = radius + radius;
+  const intervals = Math.floor(span / step + 1e-9);
+  const aligned = intervals > 0 && Math.abs(span / step - intervals) <= 1e-9;
+  return { n: intervals + 1, from: -radius, to: aligned ? radius : -radius + intervals * step };
+}
+
+// Grid ordinals and counts change when a layer is removed. Only known MOD
+// fields and side-effect-free scalar math are allowed on the pruned path.
+const GRID_STABLE_NAMES = new Set([
+  ...MOD_FIELDS, 'PI', 'E', 'TAU', 'HALF_PI', 'QUARTER_PI', 'DEG2RAD', 'RAD2DEG',
+  'abs', 'acos', 'asin', 'atan', 'atan2', 'ceil', 'cos', 'exp', 'floor', 'ln',
+  'log', 'max', 'min', 'pow', 'round', 'sign', 'sin', 'sqrt', 'tan',
 ]);
 
-/** Top-level conjunction flatening (source `&` folds to output `&&`). */
-function flattenConjuncts(e: Expr): Expr[] {
-  if (e.k === 'bin' && (e.op === '&' || e.op === '&&')) {
-    return [...flattenConjuncts(e.a), ...flattenConjuncts(e.b)];
-  }
-  return [e];
-}
-
-/** Replace the n-th leaf conjunct of the &&/& spine (leaf-counting DFS:
- *  nested conjunctions recurse, every other node counts as one leaf). Only
- *  nodes on the path to the replaced leaf are rebuilt; every unchanged
- *  subtree keeps its reference — so the predProgram splice driven by
- *  `stmt.e === predAst` stays consistent. Returns the original node when
- *  nothing changed. */
-function replaceNthConjunct(e: Expr, replacement: Expr, n: number): Expr {
-  if (e.k === 'bin' && (e.op === '&' || e.op === '&&')) {
-    let count = 0;
-    const walk = (node: Expr): Expr => {
-      if (node.k === 'bin' && (node.op === '&' || node.op === '&&')) {
-        const a = walk(node.a);
-        const b = walk(node.b);
-        if (a === node.a && b === node.b) return node;
-        return { k: 'bin', op: node.op, a, b };
-      }
-      const idx = count++;
-      return idx === n ? replacement : node;
-    };
-    return walk(e);
-  }
-  return n === 0 ? replacement : e;
-}
-
-/** Detect the first surface-cut conjunct, or null. Requirements (benchmark
- *  §4): comparison `<`/`<=`; one side a single-arg `abs(...)` whose inner is
- *  `coord - f` or `f - coord` with coord a bare x/y/z identifier; the other
- *  side a positive numeric-literal eps with `0 < eps ≤ step·0.55` (thin
- *  relative to the grid step, strictly positive so the birth-time
- *  re-evaluation `0 < eps` holds); f reads ONLY the two non-collapsed axes
- *  (identifier-node allowlist — deterministic call names such as exp/cos/sqrt
- *  are not variables and are ignored; every other identifier is either
- *  emitter-only, a zero-bound record field, or self-referential); f has no
- *  nondeterministic calls. */
-function detectSurfaceCut(pred: Expr, step: number): SurfaceCut | null {
-  const maxEps = step * 0.55;
-  for (const [conjIndex, conj] of flattenConjuncts(pred).entries()) {
-    if (conj.k !== 'bin' || (conj.op !== '<' && conj.op !== '<=')) continue;
-    const pairs: Array<[Expr, Expr]> = [
-      [conj.a, conj.b],
-      [conj.b, conj.a],
-    ];
-    for (const [lhs, rhs] of pairs) {
-      if (lhs.k !== 'call' || lhs.name !== 'abs' || lhs.args.length !== 1) continue;
-      if (rhs.k !== 'num') continue;
-      const eps = Number(rhs.text);
-      if (!Number.isFinite(eps) || eps <= 0 || eps > maxEps + 1e-12) continue;
-      const inner = lhs.args[0]!;
-      if (inner.k !== 'bin' || inner.op !== '-') continue;
-      let coordName: string | null = null;
-      let f: Expr | null = null;
-      if (inner.a.k === 'id' && AXIS_INDEX.has(inner.a.name)) {
-        coordName = inner.a.name;
-        f = inner.b;
-      } else if (inner.b.k === 'id' && AXIS_INDEX.has(inner.b.name)) {
-        coordName = inner.b.name;
-        f = inner.a;
-      }
-      if (coordName === null || f === null) continue;
-      // Only true identifier nodes count as referenced axes. collectIds would
-      // also add call names (exp/cos/sqrt/…), which are deterministic math, not
-      // variables, and would poison the axis allowlist below.
-      const ids = new Set<string>();
-      const collectAxisRefs = (e: Expr): void => {
-        switch (e.k) {
-          case 'id':
-            ids.add(e.name);
-            return;
-          case 'un':
-            collectAxisRefs(e.e);
-            return;
-          case 'bin':
-            collectAxisRefs(e.a);
-            collectAxisRefs(e.b);
-            return;
-          case 'tern':
-            collectAxisRefs(e.c);
-            collectAxisRefs(e.a);
-            collectAxisRefs(e.b);
-            return;
-          case 'call':
-            e.args.forEach(collectAxisRefs);
-            return;
-          case 'tuple':
-            e.items.forEach(collectAxisRefs);
-            return;
-          default:
-            return;
-        }
-      };
-      collectAxisRefs(f);
-      let axisFree = true;
-      for (const id of ids) {
-        if (id === coordName || !AXIS_INDEX.has(id)) {
-          axisFree = false;
-          break;
-        }
-      }
-      if (!axisFree) continue;
-      if (hasNonsimplifiableCall(f)) continue;
-      return {
-        axisIndex: AXIS_INDEX.get(coordName)!,
-        axisName: coordName as 'x' | 'y' | 'z',
-        f,
-        conjIndex,
-      };
-    }
-  }
+function signedLiteral(expr: Expr): number | null {
+  if (expr.k === 'num') return expr.v;
+  if (expr.k === 'un' && expr.op === '-' && expr.e.k === 'num') return -expr.e.v;
   return null;
+}
+
+function pruneGridLayers(axes: GridAxis[], step: number, predicate: Expr, motion: Program | null): void {
+  const reads = new Set<string>();
+  collectIds(predicate, reads);
+  for (const stmt of motion ?? []) {
+    for (const expr of stmt.k === 'expr' ? [stmt.e] : stmt.values) collectIds(expr, reads);
+  }
+  if ([...reads].some((name) => !GRID_STABLE_NAMES.has(name))) return;
+
+  const inspect = (expr: Expr): void => {
+    if (expr.k !== 'bin') return;
+    if (expr.op === '&' || expr.op === '&&') {
+      inspect(expr.a);
+      inspect(expr.b);
+      return;
+    }
+    if (expr.op !== '<' && expr.op !== '<=') return;
+    if (expr.a.k !== 'call' || expr.a.name !== 'abs' || expr.a.args.length !== 1) return;
+    const diff = expr.a.args[0]!;
+    if (diff.k !== 'bin' || diff.op !== '-') return;
+    const coord = diff.a.k === 'id' ? diff.a : diff.b;
+    if (coord.k !== 'id') return;
+    const axisIndex = AXIS_NAMES.findIndex((axis) => coord.name === axis);
+    if (axisIndex === -1) return;
+    const center = signedLiteral(coord === diff.a ? diff.b : diff.a);
+    const width = signedLiteral(expr.b);
+    if (center === null || width === null || !Number.isFinite(center) || !(width > 0 && width < step / 2)) return;
+
+    const { n, from } = axes[axisIndex]!;
+    if (n <= 1 || !Number.isSafeInteger(n)) return;
+    const index = Math.round((center - from) / step);
+    if (index < 0 || index >= n) return;
+    const coordinate = (i: number): number => from + i * step;
+    const passes = (i: number): boolean => {
+      const distance = Math.abs(coordinate(i) - center);
+      return expr.op === '<' ? distance < width : distance <= width;
+    };
+    if (!passes(index) || (index > 0 && passes(index - 1)) || (index + 1 < n && passes(index + 1))) return;
+    const value = coordinate(index);
+    axes[axisIndex] = { n: 1, from: value, to: value };
+  };
+  inspect(predicate);
 }
 
 function translateFlatE(
@@ -1789,26 +1692,10 @@ function translateFlatE(
         // and ignore (aggregated into one info per command below).
         recSeen = true;
       } else {
-        // User-local variable (spec §6.1/§6.3 v1.3): benchmark §3 dead-variable
-        // elimination — a purely constant write inlines the value into every
-        // later read directly (no cb_var_* allocation, no seed, no update
-        // line); a non-constant write allocates the versioned `cb_var_*`
-        // state variable, seeded 0 (unwritten = MOD field default 0).
-        // Bug 2 exception: a pre-bound target (first read at/before first
-        // write) already owns a seeded slot from the pre-scan above — the
-        // constant branch's writesU entry then passes the userNames gate in
-        // the update loop and reassigns `slot = rhs` every tick, so pre-write
-        // reads observe the written value from the next tick (sequential
-        // re-execution, matching the speed chain).
-        // Reserved builtin names lower too (no warning, §6.1).
-        if (isConstantRhs(rhs)) {
-          writesU.set(target, rhs);
-          stmtWrites.set(target, rhs);
-        } else {
-          if (!userNames.has(target)) userNames.set(target, userFactory(target));
-          writesU.set(target, rhs);
-          stmtWrites.set(target, userNames.get(target) ?? target);
-        }
+        // Later statements read the current particle's assigned value. The
+        // emitter slot is used solely for reads before the first write.
+        if (userNames.has(target)) writesU.set(target, rhs);
+        stmtWrites.set(target, rhs);
       }
     });
     // Post-statement: later reads inline the new binding (§6.3 parallel
@@ -1985,11 +1872,7 @@ function emitConditionalFlat(args: {
   particle: string;
   head: [number, number, number, number];
   lifeClause: string | null;
-  /** Benchmark §4 (optimized mode only): a surface cut `abs(<axis> - f) < eps`
-   *  — the grid is already collapsed along <axis>, and fStr (predicate-bind
-   *  translation, outer parens stripped) rides a birth-time
-   *  `pos.<axis> = fStr` spawn write that re-injects the surface. */
-  surface: { axis: 'x' | 'y' | 'z'; fStr: string } | null;
+  motion: Program | null;
 }): EmitOutcome {
   const { unit, lineNo, diags, opts, randomState, once } = args;
   const integerStep = Number.isInteger(unit.speedStep ?? 1);
@@ -2000,9 +1883,9 @@ function emitConditionalFlat(args: {
   let velVarAxes: string[] = [];
   let seeds: string[] = [];
   let updateLines: string[] = [];
-  if (args.hasE) {
+  if (args.motion !== null) {
     const eRes = translateFlatE(
-      parseExpression(unit.expression ?? ''),
+      args.motion,
       lineNo,
       diags,
       opts,
@@ -2028,13 +1911,12 @@ function emitConditionalFlat(args: {
   // particle-token lets are liftable only when no update section emits.
   const hasUpdateSection = updateLines.length > 0 || !integerStep;
 
-  // CSE pool (§3): every final translated string that gets emitted — the
-  // predicate, the surface formula, per-axis direct velocity RHS, the color
+  // CSE pool: every final translated string that gets emitted — the
+  // predicate, per-axis direct velocity RHS, the color
   // move lines, the update lines, and the destroy predicate. Index bookkeeping
   // lets each section rebuild from the pool after CSE rewrote it in place.
   const pool: string[] = [];
   const predIdx = args.PRED !== null ? pool.push(args.PRED) - 1 : -1;
-  const surfIdx = args.surface !== null ? pool.push(args.surface.fStr) - 1 : -1;
   const velIdx = new Map<string, number>();
   for (const axis of AXIS_NAMES) {
     const direct = velocityMoves.get(axis);
@@ -2056,16 +1938,6 @@ function emitConditionalFlat(args: {
   ];
   if (lets.length > 0) {
     parts.push(`let { ${lets.map(([n, body]) => `${n} = ${body}`).join('; ')} }`);
-  }
-  if (surfIdx >= 0) {
-    // §4: spawn writes run at birth BEFORE the birth-time filter (emission.ts
-    // birth()), so the collapsed filter's surface conjunct re-evaluates at
-    // |0| < eps — true — and the remaining conjuncts cull exactly as before.
-    // The filter TEXT is byte-identical to the faithful mode, so the optimized
-    // output can never emit validate-failing syntax.
-    parts.push(
-      `spawn { pos.${args.surface!.axis} = ${stripOuterParens(pool[surfIdx]!)} }`,
-    );
   }
   // §7.3: the current visitor grammar takes flat-emitter culling formulas as
   // quoted arguments (`filter "expr"`), see ParticleViewer test/preview.test.ts.
@@ -2178,8 +2050,7 @@ function emitConditional(
     pushDiag(diags, lineNo, DIAG.NSTEP, 'warning', `step=${fmt(unit.step)} <= 0; command skipped`);
     return { kind: 'skip', reason: 'step <= 0 (W-NSTEP)' };
   }
-  // Predicate: parse once, BEFORE the grid is built — benchmark §4's surface-
-  // cut detection needs the AST to decide the effective grid. The reference
+  // Predicate: parse before grid pruning. The reference
   // set + motion state decide Form A eligibility (§7.3 L403-406).
   // v1.3.5: bare `null` predicate = MOD full-point semantics (wiki examples:
   // 「null 表达式 = 全点生成」). Translating the identifier `null` as const 0
@@ -2206,78 +2077,22 @@ function emitConditional(
   }
   const hasE = unit.expression !== undefined && unit.expression !== '';
 
-  // Benchmark §4 (optimized mode only): an explicit surface conjunction
-  // `abs(<axis> - f(<other two axes>)) < eps` with eps ≤ step·0.55 describes a
-  // 2D sheet that the 3D grid currently samples WITH HOLES through. Collapse
-  // the grid along <axis> (effective radius 0 → a single slice) and re-inject
-  // the surface as a birth-time `pos.<axis> = f(...)` spawn write: spawn writes
-  // run at birth BEFORE the birth-time filter (emission.ts birth()), so the
-  // collapsed filter's surface conjunct always re-evaluates true — which would
-  // leave the column grid UNFILTERED (Bug 1). Fix: the vacuous conjunct is
-  // REPLACED by the boundary clip `from <= f(...) <= to` over the ORIGINAL axis
-  // range (splice below the grid closure), so columns whose f falls outside
-  // the sampled grid are culled at birth and crest columns (f exactly on a
-  // range edge) survive. Form B only (hasE): Form A's compose has no motion
-  // phase to hang a spawn write on, and its where-clause already culls the
-  // same cells natively.
-  const surface =
-    opts.mode === 'optimized' && hasE && predAst !== null
-      ? detectSurfaceCut(predAst, unit.step)
-      : null;
-
-  const [rx, ry, rz] = unit.range;
-  const grid = (r: number, step: number) => {
-    const n = 2 * Math.max(0, Math.floor(Math.abs(r) / step + 1e-9)) + 1;
-    // Snap aligned-endpoint arithmetic: -0.6 + 12*0.1 lands on
-    // 0.6000000000000002 in binary float; emit the intended 0.6 (cosmetic,
-    // 1e-12 tolerance is far below the step quantum 0.1).
-    const snap = (v: number) => {
-      const s = Math.round(v * 1e12) / 1e12;
-      return s === 0 ? 0 : s;
-    };
-    return { n, from: snap(-r), to: snap(-r + (n - 1) * step) };
-  };
-  // §4: on a detected surface axis the grid collapses to a single slice
-  // (r = 0 → n = 1, from = to = 0); the caps below measure the REDUCED count.
-  const gx = grid(surface !== null && surface.axisIndex === 0 ? 0 : rx, unit.step);
-  const gy = grid(surface !== null && surface.axisIndex === 1 ? 0 : ry, unit.step);
-  const gz = grid(surface !== null && surface.axisIndex === 2 ? 0 : rz, unit.step);
-  // Bug 1 boundary clip: replace the (now vacuous) surface conjunct with
-  // `from <= f(...) <= to` over the ORIGINAL axis range, so columns whose f
-  // falls outside the sampled grid are culled at birth while crest columns
-  // (f exactly on a range edge) survive. Spliced into the predicate AST by
-  // reference equality BEFORE predIds/predReads are computed, so the clip
-  // rides the normal translation path — it adds only num/bin nodes (no new
-  // ids, no random consumption). Unconditional on the detection gate above
-  // (optimized + Form B already ensured there).
-  if (surface !== null && predAst !== null) {
-    const original = grid(unit.range[surface.axisIndex], unit.step);
-    const clip: Expr = {
-      k: 'bin',
-      op: '&&',
-      a: {
-        k: 'bin',
-        op: '>=',
-        a: surface.f,
-        b: { k: 'num', text: fmt(original.from), v: original.from },
-      },
-      b: {
-        k: 'bin',
-        op: '<=',
-        a: surface.f,
-        b: { k: 'num', text: fmt(original.to), v: original.to },
-      },
-    };
-    for (const stmt of predProgram) {
-      if (stmt.k === 'expr' && stmt.e === predAst) {
-        stmt.e = replaceNthConjunct(stmt.e, clip, surface.conjIndex);
-        predAst = stmt.e;
-        break;
-      }
-    }
+  const motion = hasE ? parseExpression(unit.expression!) : null;
+  const axes = unit.range.map((radius) => gridAxis(radius, unit.step));
+  const originalCells = axes.reduce((count, axis) => count * axis.n, 1);
+  const predIds = new Set<string>();
+  if (predAst !== null) collectIds(predAst, predIds);
+  const sp: [number, number, number] = unit.speed ?? [0, 0, 0];
+  const formA =
+    !hasE && sp.every((speed) => speed === 0) &&
+    !DYNAMIC_PREDICATE_NAMES.some((name) => predIds.has(name)) &&
+    (predAst === null || !hasRandom(predAst)) && originalCells <= COMPOSE_CELLS_MAX;
+  if (opts.mode === 'optimized' && predAst !== null && (formA || originalCells <= FLAT_BIRTHS_PER_TICK)) {
+    pruneGridLayers(axes, unit.step, predAst, motion);
   }
+  const [gx, gy, gz] = axes as [GridAxis, GridAxis, GridAxis];
   const cells = gx.n * gy.n * gz.n;
-  if (cells > GRID_HARD_CELLS) {
+  if (!Number.isFinite(cells) || cells > GRID_HARD_CELLS) {
     pushDiag(
       diags,
       lineNo,
@@ -2299,19 +2114,6 @@ function emitConditional(
 
   const particle = particleRef(unit.particle, lineNo, diags, once);
   const head: [number, number, number, number] = unit.color ?? [1, 1, 1, 1];
-
-  const predIds = new Set<string>();
-  if (predAst !== null) collectIds(predAst, predIds);
-  const sp: [number, number, number] = unit.speed ?? [0, 0, 0];
-  const formA =
-    !hasE &&
-    sp[0] === 0 &&
-    sp[1] === 0 &&
-    sp[2] === 0 &&
-    !predIds.has('t') &&
-    !predIds.has('time') &&
-    (predAst === null || !hasRandom(predAst)) &&
-    cells <= COMPOSE_CELLS_MAX;
 
   // Predicate read environment (spec §7.3 L395-401 + §6.2 static table):
   // Form A binds grid coordinates to `sample.*` fields (the only legal
@@ -2359,7 +2161,6 @@ function emitConditional(
   }
   const predCtx = makeCtx(predReads, lineNo, once, diags, opts, randomState);
   let PRED: string | null = null;
-  let surfaceF: string | null = null;
   if (predAst !== null) {
     let predSrc: string | null = null;
     for (const stmt of predProgram) {
@@ -2385,14 +2186,7 @@ function emitConditional(
       return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
     }
     PRED = predicateSource(predAst, predSrc);
-    if (surface !== null) {
-      // Surface formula in the SAME predicate bind context (x/y/z → pos.*,
-      // dis/s1/s2 → initial.pos.*), simplified for the same reason. Paren
-      // stripping is safe here: the value rides a `spawn { pos.<axis> = … }`
-      // assignment, never a quoted filter where outer parens are load-bearing
-      // (`((A) && (B)) != 0`).
-      surfaceF = stripOuterParens(translateExpr(simplifyExpr(surface.f), predCtx));
-    }
+
   }
 
   const name = `cb_cond_${lineNo}`;
@@ -2434,10 +2228,7 @@ function emitConditional(
     particle,
     head,
     lifeClause,
-    surface:
-      surface !== null && surfaceF !== null
-        ? { axis: surface.axisName, fStr: surfaceF }
-        : null,
+    motion,
   });
 }
 
@@ -2472,7 +2263,7 @@ export function emitParsedUnit(
     case 'passthrough':
       return { lines: [unit.text], commands: 1 };
     case 'unsupported': {
-      const lines = [`# [cb2pdraw] line ${lineNo}: skipped (${unit.code}) ${unit.reason}`];
+      const lines = [`# [cb2pdraw] line ${lineNo}: skipped (${unit.code}) ${unit.reason.replace(/[\r\n]+/g, ' ')}`];
       if (unit.hint) lines.push(`# hint: ${unit.hint}`);
       lines.push(`# original: ${unit.text}`);
       return { lines, commands: 0 };
@@ -2532,7 +2323,7 @@ export function emitUnit(
     const extra: string[] = [];
     for (let i = mark; i < diags.length; i++) {
       const d = diags[i]!;
-      extra.push(`# [cb2pdraw:${d.code}] ${d.message}`);
+      extra.push(`# [cb2pdraw:${d.code}] ${d.message.replace(/[\r\n]+/g, ' ')}`);
     }
     res.lines = [`# [cb2pdraw] line ${lineNo}: ${unit.text ?? ''}`, ...extra, ...res.lines];
   }

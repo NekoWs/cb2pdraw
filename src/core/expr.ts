@@ -72,6 +72,7 @@ export function lexExpression(src: string): Tok[] {
       const v = text.startsWith('0x') || text.startsWith('0X')
         ? Number.parseInt(text.slice(2), 16)
         : Number.parseFloat(text);
+      if (!Number.isFinite(v)) throw new ExprParseError(`number '${text}' is out of range at offset ${i}`);
       toks.push({ t: 'num', v: String(v) });
       i += text.length;
       continue;
@@ -768,8 +769,8 @@ export interface TranslateCtx {
  * of passing Math.random through. Viewer-only preview helpers (cosh/
  * sinh/tanh/trunc/log10/length/lerp/dot/cross/rotateX/Y/Z/normalize/
  * projectToPath/…) are deliberately absent — the command validator rejects
- * them outside compose lengths; unknown calls still pass through verbatim +
- * W-UNKNOWN-ID so engine rejection stays visible.
+ * them outside compose lengths; unknown calls use the same diagnosed zero
+ * fallback as unknown variables.
  */
 export const PASSTHROUGH_CALLS = new Set([
   'abs', 'acos', 'asin', 'atan', 'atan2', 'ceil', 'cos', 'exp', 'floor',
@@ -812,7 +813,10 @@ export function translateExpr(e: Expr, ctx: TranslateCtx): string {
     case 'call': {
       const args = e.args.map((a) => translateExpr(a, ctx));
       if (e.name === 'random') return ctx.random();
-      if (!PASSTHROUGH_CALLS.has(e.name)) ctx.unknownId(e.name + '()');
+      if (!PASSTHROUGH_CALLS.has(e.name)) {
+        ctx.unknownId(e.name + '()');
+        return '0';
+      }
       return `${e.name}(${args.join(', ')})`;
     }
     case 'tuple':

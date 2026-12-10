@@ -50,12 +50,12 @@ describe('W-UNKNOWN-ID', () => {
     expect(r.output).toContain('let cb_x_1 = 0;'); // v1.3: bare unknown reads compile to 0
   });
 
-  it('unknown function name gets the "() " hook and verbatim call text', () => {
+  it('names the unsupported call and emits a valid zero fallback', () => {
     const src = paramLine('parameter', 'x=weird(1)');
     const r = transpileDetailed(src);
     const d = find(src, DIAG.UNKNOWN_ID);
-    expect(d!.message).toBe("unknown function 'weird()' emitted verbatim (engine may reject)");
-    expect(r.output).toContain('weird(1)');
+    expect(d!.message).toBe("unknown function 'weird()' has no target equivalent; emitted as 0");
+    expect(r.output.split('\n').some((line) => !line.startsWith('#') && line.includes('weird('))).toBe(false);
   });
 
   it('write to a user-local name in a static expression lowers to a cb_var let, no warning', () => {

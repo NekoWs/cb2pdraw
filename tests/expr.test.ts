@@ -389,9 +389,9 @@ describe('translateExpr', () => {
     expect(unknownSeen).toEqual([]);
   });
 
-  it('emits unknown function calls verbatim and reports name()', () => {
+  it('replaces unknown function calls with zero and reports name()', () => {
     const { out, unknownSeen } = tr('weird(1, 2)');
-    expect(out).toBe('weird(1, 2)');
+    expect(out).toBe('0');
     expect(unknownSeen).toEqual(['weird()']);
   });
 });

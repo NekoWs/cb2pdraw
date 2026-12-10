@@ -18,6 +18,7 @@ import {
   type OutputFormat,
 } from './lib/compile.js';
 import { highlightLine } from './lib/highlight.js';
+import { toSingleLine } from './lib/format.js';
 import {
   badgeLabels,
   commandCountLabel,
@@ -32,6 +33,7 @@ import type { Diagnostic } from '../core/index.js';
 const PARTICLE_VIEWER_URL = 'https://nekows.github.io/ParticleViewer/';
 const DEBOUNCE_MS = 60;
 const FLASH_MS = 1400;
+const MAX_PREVIEW_URL_LENGTH = 7500;
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -52,6 +54,7 @@ const seedInput = el<HTMLInputElement>('seed-input');
 const seedValue = el<HTMLSpanElement>('seed-value');
 const seedReset = el<HTMLButtonElement>('seed-reset');
 const seedApply = el<HTMLButtonElement>('seed-apply');
+const seedError = el<HTMLParagraphElement>('seed-error');
 
 const importBtn = el<HTMLButtonElement>('import-btn');
 const clearBtn = el<HTMLButtonElement>('clear-btn');
@@ -76,6 +79,7 @@ const badgeErrors = el<HTMLSpanElement>('badge-errors');
 const badgeWarnings = el<HTMLSpanElement>('badge-warnings');
 const badgePass = el<HTMLSpanElement>('badge-pass');
 const diagList = el<HTMLUListElement>('diag-list');
+const notice = el<HTMLParagraphElement>('notice');
 
 const state = {
   mode: 'faithful' as CompileMode,
@@ -85,6 +89,7 @@ const state = {
 
 let lastOutcome: CompileOutcome | null = null;
 let debounceTimer: number | undefined;
+let importVersion = 0;
 
 /* ---------------------------------------------------------------- output */
 
@@ -94,20 +99,20 @@ function renderOutput(text: string): void {
     const placeholder = document.createElement('span');
     placeholder.className = 'output-placeholder';
     placeholder.textContent =
-      '输出将显示在这里 — 在左侧输入 MOD 指令、拖入文件，或点击上方示例。';
+      '输入源码后，转译结果会显示在这里。';
     outputEl.appendChild(placeholder);
   } else {
-    for (const line of text.split('\n')) {
-      const row = document.createElement('div');
-      row.className = 'out-line';
+    const fragment = document.createDocumentFragment();
+    for (const [index, line] of text.split('\n').entries()) {
+      if (index > 0) fragment.append('\n');
       for (const seg of highlightLine(line)) {
         const span = document.createElement('span');
         span.className = `hl-${seg.cls}`;
         span.textContent = seg.text;
-        row.appendChild(span);
+        fragment.appendChild(span);
       }
-      outputEl.appendChild(row);
     }
+    outputEl.appendChild(fragment);
   }
   updateOutputGutter(text);
 }
@@ -152,14 +157,16 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
   if (diagnostics.length === 0) {
     const li = document.createElement('li');
     li.className = 'diag-empty';
-    li.textContent = '无诊断信息 — 输出干净。';
+    li.textContent = '无诊断信息';
     diagList.appendChild(li);
     return;
   }
   for (const d of diagnostics) {
     const li = document.createElement('li');
-    li.className = 'diag-item';
-    li.title = `跳转到源码第 ${d.line} 行`;
+    const jump = document.createElement('button');
+    jump.type = 'button';
+    jump.className = 'diag-item';
+    jump.title = `跳转到源码第 ${d.line} 行`;
 
     const level = document.createElement('span');
     level.className = d.severity === 'warning' ? 'lvl warn' : 'lvl info';
@@ -177,8 +184,9 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
     msg.className = 'msg';
     msg.textContent = d.message;
 
-    li.append(level, code, line, msg);
-    li.addEventListener('click', () => gotoSourceLine(d.line));
+    jump.append(level, code, line, msg);
+    jump.addEventListener('click', () => gotoSourceLine(d.line));
+    li.appendChild(jump);
     diagList.appendChild(li);
   }
 }
@@ -186,6 +194,8 @@ function renderDiagnostics(diagnostics: Diagnostic[]): void {
 /* --------------------------------------------------------------- compile */
 
 function runCompile(): void {
+  window.clearTimeout(debounceTimer);
+  debounceTimer = undefined;
   const source = sourceEl.value;
   const outcome = compile(source, { mode: state.mode, seed: state.seed, format: state.format });
   lastOutcome = outcome;
@@ -194,13 +204,24 @@ function runCompile(): void {
   renderDiagnostics(outcome.diagnostics);
   lineCounter.textContent = lineCountLabel(source === '' ? 0 : gutterCount(source));
   commandCounter.textContent = commandCountLabel(outcome.commandCount);
-  outputLineCounter.textContent = lineCountLabel(gutterCount(outcome.output));
+  outputLineCounter.textContent = lineCountLabel(outcome.output === '' ? 0 : gutterCount(outcome.output));
+  for (const button of [copyBtn, viewerBtn, downloadBtn]) {
+    button.disabled = outcome.commandCount === 0;
+  }
   updateGutter();
 }
 
 function scheduleCompile(): void {
   window.clearTimeout(debounceTimer);
   debounceTimer = window.setTimeout(runCompile, DEBOUNCE_MS);
+  // Keep every action reachable while the new buffer is awaiting compilation.
+  const blank = sourceEl.value.trim() === '';
+  for (const button of [copyBtn, viewerBtn, downloadBtn]) button.disabled = blank;
+}
+
+function currentOutcome(): CompileOutcome | null {
+  if (debounceTimer !== undefined) runCompile();
+  return lastOutcome?.commandCount ? lastOutcome : null;
 }
 
 /* ---------------------------------------------------------------- gutter */
@@ -245,11 +266,15 @@ function flashGutterLine(idx: number): void {
 
 function setActivePreset(id: string | null): void {
   for (const btn of Array.from(presetRow.querySelectorAll('button'))) {
-    btn.classList.toggle('active', btn.dataset.preset === id);
+    const active = btn.dataset.preset === id;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
   }
 }
 
 function loadPreset(preset: Preset): void {
+  importVersion++;
+  lineCounter.title = '';
   sourceEl.value = preset.source;
   setActivePreset(preset.id);
   scheduleCompile();
@@ -269,6 +294,7 @@ for (const preset of PRESETS) {
 /* ------------------------------------------------------------ input api */
 
 sourceEl.addEventListener('input', () => {
+  importVersion++;
   setActivePreset(null);
   scheduleCompile();
 });
@@ -281,7 +307,13 @@ function updateFromFile(text: string, name: string): void {
 }
 
 async function loadFile(file: File): Promise<void> {
-  updateFromFile(await file.text(), file.name);
+  const version = ++importVersion;
+  try {
+    const text = await file.text();
+    if (version === importVersion) updateFromFile(text, file.name);
+  } catch {
+    if (version === importVersion) showNotice(`无法读取文件 ${file.name}`);
+  }
 }
 
 importBtn.addEventListener('click', () => fileInput.click());
@@ -296,6 +328,7 @@ fileInput.addEventListener('change', () => {
 });
 
 clearBtn.addEventListener('click', () => {
+  importVersion++;
   sourceEl.value = '';
   setActivePreset(null);
   lineCounter.title = '';
@@ -306,24 +339,25 @@ clearBtn.addEventListener('click', () => {
 /* ----------------------------------------------------------- drag-drop */
 
 editorShell.addEventListener('dragover', (event) => {
+  if (!event.dataTransfer?.types.includes('Files')) return;
   event.preventDefault();
-  document.body.classList.add('dragging');
+  event.dataTransfer.dropEffect = 'copy';
   dropVeil.hidden = false;
 });
 
 editorShell.addEventListener('dragleave', (event) => {
   const related = event.relatedTarget;
   if (related instanceof Node && editorShell.contains(related)) return;
-  document.body.classList.remove('dragging');
   dropVeil.hidden = true;
 });
 
 editorShell.addEventListener('drop', (event) => {
-  event.preventDefault();
-  document.body.classList.remove('dragging');
   dropVeil.hidden = true;
   const file = event.dataTransfer?.files?.[0];
-  if (file) void loadFile(file);
+  if (file) {
+    event.preventDefault();
+    void loadFile(file);
+  }
 });
 
 /* ------------------------------------------------- toolbar: mode/format */
@@ -338,6 +372,7 @@ for (const btn of Array.from(formatToggle.querySelectorAll('button'))) {
     state.format = btn.dataset.format === 'B' ? 'B' : 'A';
     for (const other of Array.from(formatToggle.querySelectorAll('button'))) {
       other.classList.toggle('active', other === btn);
+      other.setAttribute('aria-pressed', String(other === btn));
     }
     runCompile();
   });
@@ -350,10 +385,15 @@ function setSeedPopover(open: boolean): void {
   seedBtn.setAttribute('aria-expanded', String(open));
   if (open) {
     seedInput.value = String(state.seed);
-    seedInput.classList.remove('invalid');
+    setSeedInvalid(false);
     seedInput.focus();
     seedInput.select();
   }
+}
+
+function setSeedInvalid(invalid: boolean): void {
+  seedInput.setAttribute('aria-invalid', String(invalid));
+  seedError.hidden = !invalid;
 }
 
 function syncSeedLabel(): void {
@@ -363,14 +403,15 @@ function syncSeedLabel(): void {
 function applySeedFromInput(): void {
   const parsed = parseSeed(seedInput.value);
   if (parsed === undefined) {
-    seedInput.classList.add('invalid');
+    setSeedInvalid(true);
     seedInput.focus();
     return;
   }
   state.seed = parsed;
   syncSeedLabel();
-  seedInput.classList.remove('invalid');
+  setSeedInvalid(false);
   setSeedPopover(false);
+  seedBtn.focus();
   runCompile();
 }
 
@@ -379,6 +420,7 @@ seedBtn.addEventListener('click', () => {
 });
 
 seedApply.addEventListener('click', applySeedFromInput);
+seedInput.addEventListener('input', () => setSeedInvalid(false));
 
 seedInput.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
@@ -391,7 +433,7 @@ seedReset.addEventListener('click', () => {
   seedInput.value = String(DEFAULT_SEED);
   state.seed = DEFAULT_SEED;
   syncSeedLabel();
-  seedInput.classList.remove('invalid');
+  setSeedInvalid(false);
   runCompile();
 });
 
@@ -413,6 +455,13 @@ document.addEventListener('pointerdown', (event) => {
 /* ---------------------------------------------------- output actions */
 
 const flashTimers = new Map<HTMLButtonElement, number>();
+let noticeTimer: number | undefined;
+
+function showNotice(message: string): void {
+  notice.textContent = message;
+  window.clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => { notice.textContent = ''; }, 4500);
+}
 
 function flash(btn: HTMLButtonElement, text: string, failed = false): void {
   const original = btn.dataset.label ?? btn.textContent ?? '';
@@ -429,23 +478,45 @@ function flash(btn: HTMLButtonElement, text: string, failed = false): void {
   );
 }
 
-copyBtn.addEventListener('click', () => {
-  const text = lastOutcome?.output ?? '';
-  navigator.clipboard
-    .writeText(text)
-    .then(() => flash(copyBtn, '✓ 已复制'))
-    .catch(() => flash(copyBtn, '复制失败', true));
+copyBtn.addEventListener('click', async () => {
+  const outcome = currentOutcome();
+  if (!outcome) return;
+  try {
+    await navigator.clipboard.writeText(outcome.output);
+    flash(copyBtn, '✓ 已复制');
+    showNotice('结果已复制');
+  } catch {
+    flash(copyBtn, '复制失败', true);
+    showNotice('无法访问剪贴板，可以选中输出并手动复制。');
+  }
 });
 
-viewerBtn.addEventListener('click', () => {
-  const text = lastOutcome?.output ?? '';
-  const open = () => window.open(PARTICLE_VIEWER_URL, '_blank', 'noopener');
-  navigator.clipboard.writeText(text).then(open, open);
+viewerBtn.addEventListener('click', async () => {
+  const outcome = currentOutcome();
+  if (!outcome) return;
+  const text = toSingleLine(outcome.raw);
+  const url = new URL(PARTICLE_VIEWER_URL);
+  url.search = new URLSearchParams({ preview: '1', command: text }).toString();
+  if (url.href.length <= MAX_PREVIEW_URL_LENGTH) {
+    window.open(url.href, '_blank', 'noopener');
+    return;
+  }
+  const clipboard = navigator.clipboard?.writeText(text);
+  window.open(PARTICLE_VIEWER_URL, '_blank', 'noopener');
+  try {
+    if (!clipboard) throw new Error('Clipboard unavailable');
+    await clipboard;
+    showNotice('结果已复制，请粘贴到 ParticleViewer 的指令编辑器。');
+  } catch {
+    showNotice('结果过长，请下载文件并导入 ParticleViewer。');
+  }
 });
 
 downloadBtn.addEventListener('click', () => {
-  const text = lastOutcome?.output ?? '';
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const outcome = currentOutcome();
+  if (!outcome) return;
+  const text = toSingleLine(outcome.raw);
+  const blob = new Blob([text, '\n'], { type: 'text/plain;charset=utf-8' });
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -453,7 +524,7 @@ downloadBtn.addEventListener('click', () => {
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 
 /* ----------------------------------------------------------------- boot */

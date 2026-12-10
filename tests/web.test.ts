@@ -24,6 +24,10 @@ import {
 const opts = { mode: 'faithful' as const, seed: DEFAULT_SEED, format: 'A' as const };
 
 describe('format: Mode B single-line flattening', () => {
+  it('strips an optional slash from Java function commands', () => {
+    expect(toSingleLine(' /pdraw camera reset\r\n/execute run pdraw camera reset\r\n'))
+      .toBe('pdraw camera reset\nexecute run pdraw camera reset');
+  });
   it('joins trailing-backslash continuations into one physical line', () => {
     const multi = [
       'pdraw particle emitter a at 0 0 0 { \\',
@@ -160,6 +164,7 @@ describe('shell helpers (zh-CN UI)', () => {
   });
 
   it('statusOf reports exact counts for pass / fail', () => {
+    expect(statusOf('# comment only', 0, 0)).toEqual({ key: 'standby', label: '未生成命令' });
     expect(statusOf('/particle x', 0, 3)).toEqual({
       key: 'pass',
       label: '编译成功 · 3 条命令',

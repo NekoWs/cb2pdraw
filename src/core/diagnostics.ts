@@ -15,9 +15,8 @@ export interface Diagnostic {
 }
 
 export interface TranspileOptions {
-  /** Default 'faithful'. 'optimized' enables the benchmark optimizations:
-   *  algebraic simplification, dead-state elimination, bare-alias namespace
-   *  migration (sample./particle. fields) and surface-cut boundary clipping. */
+  /** Default 'faithful'. 'optimized' enables dead-state elimination and
+   * pruning of conditional grid layers that cannot pass the predicate. */
   mode?: 'faithful' | 'optimized';
   /** Seed for deterministic random() translation. Default 20240613. */
   seed?: number;

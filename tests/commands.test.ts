@@ -29,6 +29,20 @@ function codes(diags: Diagnostic[]): string[] {
 /** A syntactically complete normal-family line: 16 tokens after the family. */
 const NORMAL16 = 'particleex normal flame 0 0 0 1 1 1 1 0.5 0 0 0.1 0.1 0.1 5 10';
 
+it('reports malformed legacy arguments before generating target commands', () => {
+  for (const source of [
+    NORMAL16.replace('5 10', '1.5 10'),
+    NORMAL16.replace('flame 0 0 0', 'flame ~+ ~ ~'),
+    NORMAL16.replace('flame 0 0 0', 'flame ~+2 ~ ~'),
+    NORMAL16.replace('flame 0 0 0', 'flame ^ ~ ^'),
+    `${NORMAL16} 'vx=1`,
+  ]) {
+    const { unit, diags } = parse(source);
+    expect(unit?.kind).toBe('unsupported');
+    expect(codes(diags)).toContain(DIAG.ARGPARSE);
+  }
+});
+
 // ---------------------------------------------------------------------------
 // lexArgs
 // ---------------------------------------------------------------------------
