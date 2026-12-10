@@ -81,17 +81,10 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .brand-mark {
   width: 38px;
   height: 38px;
-  display: grid;
-  place-items: center;
   flex: none;
-  color: #252b17;
-  background: var(--accent);
-  border: 1px solid var(--accent-hover);
-  border-radius: 9px;
-  box-shadow: 0 2px 12px rgba(213, 241, 128, 0.08), inset 0 -6px 15px rgba(161, 196, 76, 0.15);
+  border-radius: 10px;
+  box-shadow: 0 2px 12px #83c8f41a;
 }
-
-.brand-mark svg { width: 23px; height: 23px; stroke-width: 1.85; }
 
 .brand h1 {
   margin: 0;
