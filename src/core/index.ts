@@ -32,7 +32,7 @@ export function transpileDetailed(
 ): TranspileResult {
   const mode = options.mode ?? 'faithful';
   const seed = options.seed ?? DEFAULT_EMIT_OPTIONS.seed;
-  const opts: EmitOptions = { ...DEFAULT_EMIT_OPTIONS, seed };
+  const opts: EmitOptions = { ...DEFAULT_EMIT_OPTIONS, seed, mode };
   const diags: Diagnostic[] = [];
   const randomState = makeRandomState();
 
@@ -41,7 +41,8 @@ export function transpileDetailed(
       line: 0,
       code: DIAG.OPTIMIZED_RESERVED,
       severity: 'info',
-      message: "mode 'optimized' is reserved; output is identical to faithful mode",
+      message:
+        "mode 'optimized': benchmark optimizations active — algebraic simplification, dead-state/CSE elimination, and surface dimension reduction where provably safe",
     });
   }
 

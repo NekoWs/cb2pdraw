@@ -12,7 +12,8 @@ export type CompileMode = 'faithful' | 'optimized';
 export type OutputFormat = 'A' | 'B';
 
 export interface CompileOptions {
-  /** Transpiler mode (both currently identical; reserved for future modes). */
+  /** Transpiler mode: 'faithful' = brute-force 3D grid, byte-faithful shapes;
+   *  'optimized' = simplification + CSE + provably-safe surface reduction. */
   mode: CompileMode;
   /** Deterministic seed for random(). */
   seed: number;

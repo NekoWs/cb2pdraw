@@ -325,17 +325,25 @@ describe('conditional family emission', () => {
     expect(r.output).toContain('sample grid from -4 -4 -4 to 4 4 4 step 0.5');
     expect(r.output).toContain('filter "');
     expect(r.output).not.toContain('compose');
-    // velocity trio seeds — SPACE-joined between sections (§flat grammar:
-    // `;` only inside { } blocks); cb_mt seed precedes update (spec §7.4)
-    expect(flat!).toContain('with variable cb_vx 0 with variable cb_vy 0 with variable cb_vz 0');
+    // Dead-state elimination: the ONLY written velocity axis is vy, so the
+    // never-written cb_vx/cb_vz are dropped entirely (no `with variable`
+    // slots); cb_vy survives because update { } writes it. cb_mt is the
+    // pure-increment time counter (step 0.05 is non-integer, so it is NOT
+    // folded into particle.ageTicks); its seed precedes update (spec §7.4).
+    expect(flat!).toContain('with variable cb_vy 0');
+    expect(flat!).toContain('with variable cb_mt 0');
     expect(flat!.indexOf('with variable cb_mt 0')).toBeLessThan(flat!.indexOf('update {'));
-    expect(flat!).toContain('cb_vy = ');
+    expect(flat).not.toContain('cb_vx');
+    expect(flat).not.toContain('cb_vz');
+    expect(flat!).toContain('cb_vy = sin(cb_mt) * 0.2');
     expect(flat!).toContain('cb_mt = cb_mt + 0.05');
-    // v1.3.4: move copies the cb_v* variables into the engine velocity
-    // registers every tick — the engine integrates pos += vel per tick.
-    expect(flat!).toContain('velocity.x = cb_vx;');
-    expect(flat!).toContain('velocity.y = cb_vy;');
-    expect(flat!).toContain('velocity.z = cb_vz');
+    // v1.3.4: move copies the LIVE cb_v* variable into the engine velocity
+    // register every tick — the engine integrates pos += vel per tick. The
+    // dead axes are simply absent (a burst particle spawns velocity: zero, so
+    // omitting velocity.x/z is bit-identical to the old `= cb_vx` (=0)).
+    expect(flat!).toContain('move { velocity.y = cb_vy }');
+    expect(flat).not.toContain('velocity.x');
+    expect(flat).not.toContain('velocity.z');
     expect(flat).toContain('life 60');
     // v1.3.5: one-shot burst semantics — the whole matching surface generates
     // the instant the command runs (MOD parity); pd doc pair `rate all max
@@ -357,14 +365,24 @@ describe('conditional family emission', () => {
     );
     const flat = r.output.split('\n').find((l) => l.startsWith('pdraw particle emitter cb_cond_1'));
     expect(flat).toBeDefined();
-    expect(flat!).toContain('velocity.y = ');
+    // dy/dz read PER-PARTICLE fields (initial.pos.*), so the axis bypasses the
+    // cb_v* layer entirely and the folded RHS rides move { } directly (§4.3:
+    // emitter-level update { } may not read particle fields).
+    expect(flat!).toContain('move { velocity.y = 0.1 * sqrt(');
     expect(flat!).toContain('initial.pos.x'); // dx → initial.pos.x
     expect(flat!).toContain('initial.pos.z'); // dz → initial.pos.z
-    // No cb_vy store: the particle-reading axis never rides update { }.
+    // Iron law: every `^2` reduces to (base*base) in BOTH modes — no pow(base,2).
+    expect(flat).not.toContain('pow(');
+    expect(flat!).toContain('(initial.pos.x * initial.pos.x)');
+    expect(flat!).toContain('(initial.pos.z * initial.pos.z)');
+    // Step is the integer 1 → t folds to particle.ageTicks (no cb_mt seed, no
+    // update { }); the only written axis is vy and it routes direct, so there
+    // are NO `with variable` seeds. The dead cb_vx/cb_vz are dropped too.
+    expect(flat).not.toContain('with variable');
+    expect(flat).not.toContain('update {');
     expect(flat).not.toMatch(/update \{[^}]*\bcb_vy\s*=/);
-    // Pure-constant axes keep the cb_v* indirection.
-    expect(flat).toContain('velocity.x = cb_vx');
-    expect(flat).toContain('velocity.z = cb_vz');
+    expect(flat).not.toContain('velocity.x');
+    expect(flat).not.toContain('velocity.z');
     expectGrammarSweep(r.output);
   });
 
@@ -398,12 +416,22 @@ describe('conditional family emission', () => {
     expect(r.commandCount).toBe(1);
     const flat = r.output.split('\n').find((l) => l.startsWith('pdraw particle emitter cb_cond_1'));
     expect(flat).toMatch(/^pdraw particle emitter cb_cond_1 at 0 0 0 .* burst instanced$/);
-    // Color seeds from the head constants; update assigns only written channels.
-    expect(flat!).toContain('with variable cb_cr 1 with variable cb_cg 1 with variable cb_cb 1 with variable cb_ca 1');
-    expect(flat!).toContain('cb_cr = ');
-    expect(flat!).toContain('cb_ca = 0.5');
-    // Member-wise color writes lead the move block (flat look has no rgb()/alpha).
-    expect(flat!).toContain('move { color.r = cb_cr; color.a = cb_ca;');
+    // Dead-state elimination on the color layer: only channels actually
+    // written by speedExpression survive as state vars. cr is written (update
+    // assigns sin(cb_mt)) so cb_cr is seeded from the head constant; cb_cg/
+    // cb_cb are NEVER written and the g/b move members are absent, so they are
+    // dropped (look's static #ffffff already supplies g=b=1). alpha is a
+    // constant (0.5), so it inlines straight into the move member — no cb_ca
+    // var. cb_mt is the counter (step 0.05 non-integer).
+    expect(flat!).toContain('with variable cb_cr 1');
+    expect(flat!).toContain('with variable cb_mt 0');
+    expect(flat).not.toContain('cb_cg');
+    expect(flat).not.toContain('cb_cb');
+    expect(flat).not.toContain('cb_ca');
+    expect(flat!.indexOf('with variable cb_mt 0')).toBeLessThan(flat!.indexOf('update {'));
+    expect(flat!).toContain('cb_cr = sin(cb_mt); cb_mt = cb_mt + 0.05');
+    // Member-wise color writes lead the move block; the constant alpha inlines.
+    expect(flat!).toContain('move { color.r = cb_cr; color.a = 0.5 }');
     expect(flat).toContain('look texture particle:minecraft:blaze color #ffffff glow false');
     expect(flat).not.toContain('color = rgb(');
     expectGrammarSweep(r.output);
@@ -523,21 +551,144 @@ describe('passthrough and unsupported families', () => {
 });
 
 // ---------------------------------------------------------------------------
-// optimized mode is reserved (no behavior change)
+// optimized mode: real optimizations behind a reserved info diagnostic, and
+// the surface dimension reduction (Form B flat emitter only)
 // ---------------------------------------------------------------------------
 
 describe('optimized mode', () => {
-  it('reserves the mode with an info diagnostic and identical output body', () => {
+  const stripHeader = (s: string): string => s.split('\n').slice(1).join('\n');
+
+  it('reserves the mode with an info diagnostic; non-surface bodies are identical', () => {
     const src = '/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10';
     const faithful = transpileDetailed(src);
     const optimized = transpileDetailed(src, { mode: 'optimized' });
+    // faithful mode emits no reserved diagnostic; optimized does (line 0, info).
+    expect(faithful.diagnostics.some((d) => d.code === DIAG.OPTIMIZED_RESERVED)).toBe(false);
     const opt = optimized.diagnostics[0]!;
     expect(opt.line).toBe(0);
     expect(opt.code).toBe(DIAG.OPTIMIZED_RESERVED);
     expect(opt.severity).toBe('info');
-    expect(opt.message).toBe("mode 'optimized' is reserved; output is identical to faithful mode");
-    const stripHeader = (s: string): string => s.split('\n').slice(1).join('\n');
+    expect(opt.message).toBe(
+      "mode 'optimized': benchmark optimizations active — algebraic simplification, " +
+        'dead-state/CSE elimination, and surface dimension reduction where provably safe',
+    );
+    // A `normal` emitter has no surface to reduce: bodies match byte-for-byte.
     expect(stripHeader(optimized.output)).toBe(stripHeader(faithful.output));
+  });
+
+  it('reduces a thin explicit surface to a 2D grid + exact birth pos (Form B)', () => {
+    // abs(y - f(x,z)) < eps with eps <= step*0.55 and f axis-free, plus motion
+    // (Form B). faithful keeps the brute-force 3D grid; optimized collapses the
+    // surface axis (y) to radius 0 and emits the exact birth position via spawn.
+    const src =
+      "/particleex conditional minecraft:end_rod 0 0 0 1 1 1 1 0 0 0 4 0.5 4 " +
+      "'(abs(y-(0.25*x*x))<0.05)' 0.1 20 'vy=0.1' 1 null";
+    const faithful = transpileDetailed(src);
+    const optimized = transpileDetailed(src, { mode: 'optimized' });
+    const fFlat = faithful.output.split('\n').find((l) => l.startsWith('pdraw particle emitter'))!;
+    const oFlat = optimized.output.split('\n').find((l) => l.startsWith('pdraw particle emitter'))!;
+    // faithful: full 3D grid, no spawn, W-GRIDBIG over the thick volume.
+    expect(fFlat).toContain('sample grid from -4 -0.5 -4 to 4 0.5 4 step 0.1');
+    expect(fFlat).not.toContain('spawn {');
+    expect(faithful.diagnostics.map((d) => d.code)).toContain(DIAG.GRIDBIG);
+    // optimized: surface axis collapsed to radius 0 → 2D grid + birth pos via CSE let.
+    expect(oFlat).toContain('sample grid from -4 0 -4 to 4 0 4 step 0.1');
+    expect(oFlat).toContain('let { cb_c1 = (0.25 * pos.x) }');
+    expect(oFlat).toContain('spawn { pos.y = cb_c1 * pos.x }');
+    // The reduced grid drops under the W-GRIDBIG threshold (72,291 → 6,561 cells).
+    expect(optimized.diagnostics.map((d) => d.code)).not.toContain(DIAG.GRIDBIG);
+    expectGrammarSweep(optimized.output);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Common subexpression elimination (CSE, benchmark §3): a deterministic
+// sub-formula that repeats >=2 times (balanced group, >=3 AST nodes) is lifted
+// into a single `let { … }` binding and referenced by name instead of being
+// re-expanded. Mode-independent (semantically equivalent) rewrite; particle-
+// reading lets are auto-gated whenever an `update { … }` section exists (lets
+// evaluate in emitter scope, where particle fields are not visible), and
+// nondeterministic calls (rand/hash/noise/fbm) are never lifted.
+// ---------------------------------------------------------------------------
+
+describe('common subexpression elimination (CSE)', () => {
+  const flatOf = (src: string, mode: 'faithful' | 'optimized' = 'faithful'): string => {
+    const r = transpileDetailed(src, { mode });
+    const line = r.output.split('\n').find((l) => l.startsWith('pdraw particle emitter'));
+    expect(line).toBeDefined();
+    return line!;
+  };
+  const filterOf = (flat: string): string => /filter "([^"]*)"/.exec(flat)?.[1] ?? '';
+
+  it('lifts a sub-formula repeated 2+ times into one named let', () => {
+    // (x*x+y*y) appears in both conjuncts -> one cb_c1 binding, referenced twice,
+    // with zero re-expansion inside the filter.
+    const flat = flatOf(
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 "(x*x+y*y>1)&(x*x+y*y<4)" 0.5 10 "vy=0.1" 1',
+    );
+    expect(flat).toContain('let { cb_c1 = ((pos.x * pos.x) + (pos.y * pos.y)) }');
+    expect(filterOf(flat)).toBe('((cb_c1 > 1) && (cb_c1 < 4)) != 0');
+    expect(filterOf(flat)).not.toContain('pos.x * pos.x');
+  });
+
+  it('does not lift a sub-formula that appears only once (occurrence threshold)', () => {
+    const flat = flatOf(
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 "(x*x+y*y<4)" 0.5 10 "vy=0.1" 1',
+    );
+    expect(flat).not.toContain('let {');
+    expect(filterOf(flat)).toContain('((pos.x * pos.x) + (pos.y * pos.y))');
+  });
+
+  it('emits lets in topological order (a referenced let precedes its referer)', () => {
+    // (x*x) -> cb_c1; (x*x+y*y) -> cb_c2 rewritten to reference cb_c1.
+    // ParticleViewer let scope = EARLIER lets only, so cb_c1 must precede cb_c2.
+    const flat = flatOf(
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 ' +
+        '"(x*x+y*y>1)&(x*x+y*y<4)&(x*x>0.5)" 0.5 10 "vy=0.1" 1',
+    );
+    expect(flat).toContain('let { cb_c1 = (pos.x * pos.x); cb_c2 = (cb_c1 + (pos.y * pos.y)) }');
+    const letSec = /let \{([^}]*)\}/.exec(flat)![1]!;
+    const parts = letSec.split(';').map((s) => s.trim());
+    const indexOf = new Map(parts.map((p, i) => [p.split('=')[0]!.trim(), i] as const));
+    for (let i = 0; i < parts.length; i++) {
+      const body = parts[i]!.slice(parts[i]!.indexOf('=') + 1);
+      for (const m of body.matchAll(/\bcb_c\d+\b/g)) {
+        // Every reference must point at a binding defined strictly earlier.
+        expect(indexOf.get(m[0])!).toBeLessThan(i);
+      }
+    }
+  });
+
+  it('gates out particle-reading lets when an update section is present', () => {
+    // Non-integer speedStep -> update { cb_mt = … } exists -> lets evaluate in
+    // emitter scope (particle fields not visible), so (x*x+y*y) is NOT lifted and
+    // the filter re-expands it in both conjuncts.
+    const flat = flatOf(
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 "(x*x+y*y>1)&(x*x+y*y<4)" 0.5 10 "vy=0.1" 0.05',
+    );
+    expect(flat).not.toContain('let {');
+    expect(flat).toContain('update {');
+    expect(filterOf(flat).match(/pos\.x \* pos\.x/g)).toHaveLength(2);
+  });
+
+  it('never lifts a nondeterministic sub-formula (rand stays inline in update)', () => {
+    // random() seeds an emitter-scoped rand((i)…) inside update{}; it is never
+    // promoted to a shared let (each tick's unique salt is computed inline).
+    const src =
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 ' +
+      '"(x*x+y*y>1)&(x*x+y*y<4)" 0.5 10 "vy=0.5+0.5*random()" 1';
+    const flat = flatOf(src);
+    expect(flat).toMatch(/update \{[^}]*rand\(/); // rand emitted inline in update
+    expect(flat).not.toMatch(/let \{[^}]*rand\(/); // never lifted into a let
+    expect(diagsOf(src).map((d) => d.code)).toContain('W-RANDOM');
+  });
+
+  it('is mode-independent: faithful and optimized bodies are byte-identical', () => {
+    // CSE is a semantically-equivalent rewrite -> applied identically in BOTH
+    // modes (only surface dimension reduction is optimized-exclusive).
+    const src =
+      '/particleex conditional flame 0 0 0 1 1 1 1 0 0 0 2 2 2 "(x*x+y*y>1)&(x*x+y*y<4)" 0.5 10 "vy=0.1" 1';
+    expect(flatOf(src, 'optimized')).toBe(flatOf(src, 'faithful'));
   });
 });
 

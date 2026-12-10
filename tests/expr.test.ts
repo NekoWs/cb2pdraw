@@ -17,6 +17,7 @@ import {
   lexExpression,
   normalizeTuples,
   parseExpression,
+  simplifyExpr,
   translateExpr,
   type Expr,
   type TranslateCtx,
@@ -47,6 +48,18 @@ function tr(src: string, ctx?: Partial<TranslateCtx>): { out: string; unknownSee
     ...ctx,
   };
   return { out: translateExpr(firstExpr(src), full), unknownSeen };
+}
+
+/** Apply simplifyExpr to a single expression, then render it back to a string
+ *  (identifier passthrough + fixed random token) so tests can assert on the
+ *  simplified tree structurally. */
+function sim(src: string): string {
+  const ctx: TranslateCtx = {
+    bind: (name) => name,
+    unknownId: () => {},
+    random: () => 'rand(SEED)',
+  };
+  return translateExpr(simplifyExpr(firstExpr(src)), ctx);
 }
 
 const num = (text: string, v: number): Expr => ({ k: 'num', text, v });
@@ -378,5 +391,75 @@ describe('translateExpr', () => {
     const { out, unknownSeen } = tr('weird(1, 2)');
     expect(out).toBe('weird(1, 2)');
     expect(unknownSeen).toEqual(['weird()']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// simplifyExpr (value-preserving algebraic simplification; spec §9, benchmark
+// §1 strength reduction). Iron law: every `^2` reduces to `(base*base)` in
+// BOTH modes, and a nondeterministic base is NEVER duplicated (rand(a)^2 !=
+// rand(a)*rand(b) — unique salts).
+// ---------------------------------------------------------------------------
+
+describe('simplifyExpr', () => {
+  it('folds additive identities (0+e, e+0, e-0)', () => {
+    expect(sim('0 + x')).toBe('x');
+    expect(sim('x + 0')).toBe('x');
+    expect(sim('x - 0')).toBe('x');
+  });
+
+  it('rewrites 0-e to a negation (-e)', () => {
+    expect(sim('0 - x')).toBe('(-x)');
+  });
+
+  it('folds multiplicative identities (1*e, e*1)', () => {
+    expect(sim('1 * x')).toBe('x');
+    expect(sim('x * 1')).toBe('x');
+  });
+
+  it('folds e/1 to e', () => {
+    expect(sim('x / 1')).toBe('x');
+  });
+
+  it('drops unary + but keeps unary -', () => {
+    expect(sim('+x')).toBe('x');
+    expect(sim('-x')).toBe('(-x)');
+  });
+
+  it('reduces ^2 to (base*base) for expression and deterministic-call bases', () => {
+    expect(sim('x^2')).toBe('(x * x)');
+    expect(sim('(x+y)^2')).toBe('((x + y) * (x + y))');
+    // Deterministic calls are safe to square as a product (IEEE pow(x,2)==x*x).
+    expect(sim('sin(x)^2')).toBe('(sin(x) * sin(x))');
+  });
+
+  it('keeps ^2 as pow when the base holds a nondeterministic call', () => {
+    // random() has a unique salt per call: rand(a)^2 != rand(a)*rand(b). The
+    // hasNonsimplifiableCall guard must refuse the reduction.
+    expect(sim('random()^2')).toBe('pow(rand(SEED), 2)');
+  });
+
+  it('leaves non-2 exponents untouched', () => {
+    expect(sim('x^3')).toBe('pow(x, 3)');
+    expect(sim('x^0.5')).toBe('pow(x, 0.5)');
+  });
+
+  it('folds 0*e to 0 only when e is zero-safe (no call, / or ^ inside)', () => {
+    expect(sim('0 * x')).toBe('0');
+    expect(sim('x * 0')).toBe('0');
+    // Calls can be non-finite per isZeroSafe; 0*e is not guaranteed -> keep.
+    expect(sim('0 * random()')).toBe('(0 * rand(SEED))');
+    expect(sim('0 * (x^3)')).toBe('(0 * pow(x, 3))');
+  });
+
+  it('simplifies bottom-up (inner identity folds before the outer ^2)', () => {
+    // (x+0)^2 -> x^2 -> (x*x)
+    expect(sim('(x+0)^2')).toBe('(x * x)');
+  });
+
+  it('does not constant-fold plain arithmetic (literals preserved verbatim)', () => {
+    // 2^2 -> (2*2) (the ^=2 rule), but 2*3 stays 2*3 (no numeric folding).
+    expect(sim('2^2')).toBe('(2 * 2)');
+    expect(sim('2 * 3')).toBe('(2 * 3)');
   });
 });

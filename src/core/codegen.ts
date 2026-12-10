@@ -14,13 +14,16 @@ import { DIAG, type Diagnostic } from './diagnostics.js';
 import { clampInt, fmt, identSafe } from './format.js';
 import {
   COLOR_FIELDS,
+  PASSTHROUGH_CALLS,
   collectIds,
   ExprParseError,
+  hasNonsimplifiableCall,
   hasRandom,
   RECORD_ONLY_FIELDS,
   VELOCITY_FIELDS,
   flattenValues,
   parseExpression,
+  simplifyExpr,
   translateExpr,
   type Expr,
   type Program,
@@ -41,6 +44,11 @@ export interface EmitOptions {
   maxTick: number;
   /** "immortal" life approximation for age < 0 (spec §7.5). */
   maxLife: number;
+  /** Emission strategy (benchmark §4): 'faithful' keeps the brute-force 3D
+   *  sample grid; 'optimized' additionally collapses an explicit thin-surface
+   *  predicate `abs(<axis> - f(<other axes>)) < eps` (eps ≤ step·0.55) onto a
+   *  2D grid + exact birth-time `spawn { pos.<axis> = f(...) }` write. */
+  mode?: 'faithful' | 'optimized';
 }
 
 export const DEFAULT_EMIT_OPTIONS: EmitOptions = {
@@ -48,6 +56,7 @@ export const DEFAULT_EMIT_OPTIONS: EmitOptions = {
   maxEmissionRate: 1_048_576,
   maxTick: 1_000_000,
   maxLife: 1_000_000,
+  mode: 'faithful',
 };
 
 /** Per-file random() translation state (occurrence salt, spec §6.1). */
@@ -1095,6 +1104,13 @@ interface FlatEResult {
    *  absent here keep the classic `update` + `move velocity.<axis> = cb_v<axis>`
    *  copy (byte-identical to v1.3.4 output). */
   velocityMoves: Map<string, string>;
+  /** Axes whose final write kept the versioned `cb_v<axis>` chain (non-constant
+   *  RHS, benchmark §3 dead-variable elimination): these need the `with
+   *  variable cb_v<axis> 0` seed and the `move` copy. Axes absent here and
+   *  absent from velocityMoves are never written: no seed, no update line, no
+   *  move copy (the engine's velocity registers default to 0 — same values as
+   *  the old zero-seeded copy, minus the dead state). */
+  velVarAxes: string[];
 }
 
 /** Particle-stage read bindings for the flat `move { }` scope (spec §7.3
@@ -1164,6 +1180,331 @@ function usesParticleToken(rhs: string): boolean {
  * to `0`: the emitter anchor IS the command position, so the local frame
  * centers on it (same convention as x→pos.*).
  */
+
+/** String-level redundant-paren stripping (benchmark §2): when the whole
+ *  string is wrapped in one balanced outermost paren pair, return the inside.
+ *  Applied only to final velocity/color/user/destroy/spawn RHS strings —
+ *  never to `filter` text, whose `((A) && (B)) != 0` truthiness wrap's outer
+ *  parens are load-bearing. */
+function stripOuterParens(s: string): string {
+  if (s.length < 2 || s[0] !== '(' || s[s.length - 1] !== ')') return s;
+  let depth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '(') depth += 1;
+    else if (c === ')') {
+      depth -= 1;
+      if (depth === 0) return i === s.length - 1 ? s.slice(1, -1) : s;
+    }
+  }
+  return s; // unbalanced (cannot arise from translateExpr output): leave as-is
+}
+
+/** True when the RHS text is pure numeric/operator characters (no identifier
+ *  letters): safe to inline directly into a per-particle write instead of the
+ *  emitter-level `cb_*` variable chain. Conservative — any [A-Za-z_] char
+ *  counts as a reference. */
+function isConstantRhs(rhs: string): boolean {
+  return rhs.length > 0 && !/[A-Za-z_]/.test(rhs);
+}
+
+// ---------------------------------------------------------------------------
+// Common subexpression elimination (benchmark §3): string-level greedy lift
+// of repeated balanced `(...)` groups into one `let { … }` section, run on
+// the FINAL translated strings (predicate + move/update RHS + surface
+// formula) so bindings, diagnostics and random consumption are all already
+// resolved.
+// ---------------------------------------------------------------------------
+
+/** Every balanced paren pair in s (outermost AND nested), with positions. */
+function balancedGroups(s: string): Array<{ start: number; end: number; body: string }> {
+  const out: Array<{ start: number; end: number; body: string }> = [];
+  const stack: number[] = [];
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i]!;
+    if (c === '(') stack.push(i);
+    else if (c === ')') {
+      const start = stack.pop();
+      if (start !== undefined) out.push({ start, end: i, body: s.slice(start, i + 1) });
+    }
+  }
+  return out;
+}
+
+/** Boundary-guarded occurrence count of `body` (a balanced `(...)` group) in
+ *  s: the char before/after the match must not be an identifier/numeric char,
+ *  so matches inside longer tokens or call arguments are not counted. */
+function countOccurrences(s: string, body: string): number {
+  let count = 0;
+  let idx = s.indexOf(body);
+  while (idx !== -1) {
+    const before = idx > 0 ? s[idx - 1]! : '';
+    const afterIdx = idx + body.length;
+    const after = afterIdx < s.length ? s[afterIdx]! : '';
+    if (
+      (before === '' || !/[A-Za-z0-9_.]/.test(before)) &&
+      (after === '' || !/[A-Za-z0-9_.]/.test(after))
+    ) {
+      count += 1;
+      idx = s.indexOf(body, afterIdx);
+    } else {
+      idx = s.indexOf(body, idx + 1);
+    }
+  }
+  return count;
+}
+
+/** Replace every boundary-guarded occurrence of `body` with `name`
+ *  (left-to-right, non-overlapping). */
+function replaceOccurrences(s: string, body: string, name: string): string {
+  let out = '';
+  let idx = 0;
+  for (;;) {
+    const hit = s.indexOf(body, idx);
+    if (hit === -1) {
+      out += s.slice(idx);
+      break;
+    }
+    const before = hit > 0 ? s[hit - 1]! : '';
+    const afterIdx = hit + body.length;
+    const after = afterIdx < s.length ? s[afterIdx]! : '';
+    if (
+      (before === '' || !/[A-Za-z0-9_.]/.test(before)) &&
+      (after === '' || !/[A-Za-z0-9_.]/.test(after))
+    ) {
+      out += s.slice(idx, hit) + name;
+      idx = afterIdx;
+    } else {
+      out += s.slice(idx, hit + 1);
+      idx = hit + 1;
+    }
+  }
+  return out;
+}
+
+/** Node-count proxy for lift eligibility: identifier/numeric leaves (call
+ *  names excluded) plus operator chars. `(pos.x*pos.x)` = 2 leaves + 1 op = 3
+ *  → eligible; a bare `(a)` = 1 leaf + 0 ops → not. */
+function nodeEstimate(body: string): number {
+  const noCallNames = body.replace(/[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/g, '');
+  const leaves = noCallNames.match(/[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z0-9_]+)*|\d+(?:\.\d+)?/g);
+  const ops = noCallNames.match(/[-+*/%^]/g);
+  return (leaves?.length ?? 0) + (ops?.length ?? 0);
+}
+
+/** Calls that must never be duplicated by CSE (non-deterministic or
+ *  unbounded-magnitude); the deterministic whitelist is PASSTHROUGH minus
+ *  these. */
+const CSE_BLOCKED_CALLS = new Set(['random', 'rand', 'hash', 'noise', 'fbm']);
+const CSE_DETERMINISTIC_CALLS = new Set(
+  [...PASSTHROUGH_CALLS].filter((n) => !CSE_BLOCKED_CALLS.has(n)),
+);
+
+/** True when every call name in s is on the deterministic passthrough
+ *  whitelist. Unknown calls pass through verbatim and are rejected here too
+ *  (their engine rejection stays visible; they must not be duplicated). */
+function deterministicText(s: string): boolean {
+  const re = /[A-Za-z_][A-Za-z0-9_]*(?=\s*\()/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(s)) !== null) {
+    if (!CSE_DETERMINISTIC_CALLS.has(m[0]!)) return false;
+  }
+  return true;
+}
+
+/** Greedy longest-first CSE over the mutable pool of translated strings. A
+ *  balanced group is lifted when it occurs ≥ 2 times across the CURRENT pool
+ *  *and* the already-lifted bodies, its node proxy is ≥ 3, it is deterministic,
+ *  and it references no `cb_*` state (a `let` section is parsed BEFORE the
+ *  `with variable` seeds, so state refs would dangle). `allowParticleLets`
+ *  false blocks particle-token bodies: ParticleViewer evaluates every let of
+ *  a command eagerly in the EMITTER scope (withLets + emitterClock,
+ *  emission.ts), so a let reading pos/particle would throw whenever the
+ *  emitter also has an `update { }` section. The pool strings are updated in
+ *  place; returns the lifted `[name, body]` pairs in EMISSION order.
+ *
+ *  NESTING (§3 quality): lift order is longest-first, and each shorter group
+ *  is substituted INTO the longer bodies already lifted — so `5.236*u`
+ *  collapses to `5.236*cb_c?` reusing the lifted `u` (one sqrt, not two).
+ *  Because nesting makes earlier (longer) lets reference later (shorter) ones,
+ *  and ParticleViewer `let` scope = EARLIER lets only (emitter.ts
+ *  formulaNames()), the list is REVERSED for emission and renumbered
+ *  sequentially so every `let` only references lets defined before it. */
+function applyCSE(pool: string[], allowParticleLets: boolean): Array<[string, string]> {
+  const seen = new Map<string, number>();
+  for (const s of pool) {
+    for (const g of balancedGroups(s)) {
+      seen.set(g.body, (seen.get(g.body) ?? 0) + 1);
+    }
+  }
+  const candidates = [...seen.entries()]
+    .filter(
+      ([body, n]) =>
+        n >= 2 &&
+        nodeEstimate(body) >= 3 &&
+        deterministicText(body) &&
+        !/\bcb_/.test(body) &&
+        (allowParticleLets || !usesParticleToken(body)),
+    )
+    .sort((a, b) => b[0].length - a[0].length || (a[0] < b[0] ? -1 : 1));
+  const lifted: Array<{ name: string; body: string }> = [];
+  let counter = 0;
+  for (const [body] of candidates) {
+    // Count across the pool AND the longer bodies already lifted: a group
+    // nested inside a lifted expression still counts toward its ≥2 share.
+    let current = 0;
+    for (const s of pool) current += countOccurrences(s, body);
+    for (const l of lifted) current += countOccurrences(l.body, body);
+    if (current < 2) continue; // nested/shorter candidates auto-drop below 2
+    const name = `cb_c${(counter += 1)}`;
+    for (let i = 0; i < pool.length; i++) {
+      pool[i] = replaceOccurrences(pool[i]!, body, name);
+    }
+    // Nest: rewrite the longer bodies already lifted to reference this group.
+    for (const l of lifted) {
+      const nested = replaceOccurrences(l.body, body, name);
+      if (nested !== l.body) l.body = nested;
+    }
+    lifted.push({ name, body });
+  }
+  // Emission order: reverse (shortest/subexpression first) so every referencee
+  // is defined before its referencer, then renumber cb_c1..cbN sequentially.
+  // The names AND the bodies AND the pool must all be rewritten through the same
+  // bijection, or the sections would reference a name whose definition moved.
+  lifted.reverse();
+  const rename = new Map<string, string>();
+  lifted.forEach((l, i) => rename.set(l.name, `cb_c${i + 1}`));
+  const applyRename = (s: string): string =>
+    s.replace(/\bcb_c\d+\b/g, (m) => rename.get(m) ?? m);
+  for (const l of lifted) {
+    l.name = rename.get(l.name)!;
+    l.body = applyRename(l.body);
+  }
+  for (let i = 0; i < pool.length; i++) pool[i] = applyRename(pool[i]!);
+  return lifted.map((l): [string, string] => [l.name, l.body]);
+}
+
+// ---------------------------------------------------------------------------
+// Surface-cut detection (benchmark §4, `optimized` mode only): a predicate
+// conjunct `abs(<axis> - f(<other axes>)) < eps` with a small positive eps
+// describes an explicit 2D surface embedded in the 3D sample grid. Collapsing
+// the grid along <axis> (from == to == 0) and writing `pos.<axis> = f(...)`
+// at birth reproduces the same particle set exactly: the spawn write runs
+// before the birth-time filter (ParticleViewer birth phase), so the surviving
+// conjunct re-evaluates to `abs(0) < eps` — true — and the remaining
+// conjuncts cull identically. `spawn { pos.<axis> = … }` is validator-proven
+// legal output-field syntax (emitter.ts setOutput birth phase; formulaNames
+// includes pos).
+// ---------------------------------------------------------------------------
+
+interface SurfaceCut {
+  axisIndex: 0 | 1 | 2;
+  axisName: 'x' | 'y' | 'z';
+  /** The surface formula f, in source identifiers (x/y/z); translated later
+   *  in the predicate context where x/y/z bind to pos.x/pos.y/pos.z. */
+  f: Expr;
+}
+
+const AXIS_INDEX: ReadonlyMap<string, 0 | 1 | 2> = new Map([
+  ['x', 0],
+  ['y', 1],
+  ['z', 2],
+]);
+
+/** Top-level conjunction flatening (source `&` folds to output `&&`). */
+function flattenConjuncts(e: Expr): Expr[] {
+  if (e.k === 'bin' && (e.op === '&' || e.op === '&&')) {
+    return [...flattenConjuncts(e.a), ...flattenConjuncts(e.b)];
+  }
+  return [e];
+}
+
+/** Detect the first surface-cut conjunct, or null. Requirements (benchmark
+ *  §4): comparison `<`/`<=`; one side a single-arg `abs(...)` whose inner is
+ *  `coord - f` or `f - coord` with coord a bare x/y/z identifier; the other
+ *  side a positive numeric-literal eps with `0 < eps ≤ step·0.55` (thin
+ *  relative to the grid step, strictly positive so the birth-time
+ *  re-evaluation `0 < eps` holds); f reads ONLY the two non-collapsed axes
+ *  (identifier-node allowlist — deterministic call names such as exp/cos/sqrt
+ *  are not variables and are ignored; every other identifier is either
+ *  emitter-only, a zero-bound record field, or self-referential); f has no
+ *  nondeterministic calls. */
+function detectSurfaceCut(pred: Expr, step: number): SurfaceCut | null {
+  const maxEps = step * 0.55;
+  for (const conj of flattenConjuncts(pred)) {
+    if (conj.k !== 'bin' || (conj.op !== '<' && conj.op !== '<=')) continue;
+    const pairs: Array<[Expr, Expr]> = [
+      [conj.a, conj.b],
+      [conj.b, conj.a],
+    ];
+    for (const [lhs, rhs] of pairs) {
+      if (lhs.k !== 'call' || lhs.name !== 'abs' || lhs.args.length !== 1) continue;
+      if (rhs.k !== 'num') continue;
+      const eps = Number(rhs.text);
+      if (!Number.isFinite(eps) || eps <= 0 || eps > maxEps + 1e-12) continue;
+      const inner = lhs.args[0]!;
+      if (inner.k !== 'bin' || inner.op !== '-') continue;
+      let coordName: string | null = null;
+      let f: Expr | null = null;
+      if (inner.a.k === 'id' && AXIS_INDEX.has(inner.a.name)) {
+        coordName = inner.a.name;
+        f = inner.b;
+      } else if (inner.b.k === 'id' && AXIS_INDEX.has(inner.b.name)) {
+        coordName = inner.b.name;
+        f = inner.a;
+      }
+      if (coordName === null || f === null) continue;
+      // Only true identifier nodes count as referenced axes. collectIds would
+      // also add call names (exp/cos/sqrt/…), which are deterministic math, not
+      // variables, and would poison the axis allowlist below.
+      const ids = new Set<string>();
+      const collectAxisRefs = (e: Expr): void => {
+        switch (e.k) {
+          case 'id':
+            ids.add(e.name);
+            return;
+          case 'un':
+            collectAxisRefs(e.e);
+            return;
+          case 'bin':
+            collectAxisRefs(e.a);
+            collectAxisRefs(e.b);
+            return;
+          case 'tern':
+            collectAxisRefs(e.c);
+            collectAxisRefs(e.a);
+            collectAxisRefs(e.b);
+            return;
+          case 'call':
+            e.args.forEach(collectAxisRefs);
+            return;
+          case 'tuple':
+            e.items.forEach(collectAxisRefs);
+            return;
+          default:
+            return;
+        }
+      };
+      collectAxisRefs(f);
+      let axisFree = true;
+      for (const id of ids) {
+        if (id === coordName || !AXIS_INDEX.has(id)) {
+          axisFree = false;
+          break;
+        }
+      }
+      if (!axisFree) continue;
+      if (hasNonsimplifiableCall(f)) continue;
+      return {
+        axisIndex: AXIS_INDEX.get(coordName)!,
+        axisName: coordName as 'x' | 'y' | 'z',
+        f,
+      };
+    }
+  }
+  return null;
+}
+
 function translateFlatE(
   program: Program,
   lineNo: number,
@@ -1172,9 +1513,25 @@ function translateFlatE(
   randomState: RandomState,
   once: DiagOnce,
   head: [number, number, number, number],
+  speedStep: number,
 ): FlatEResult {
+  // benchmark §3: with an integer speedStep the cb_mt timer is a pure
+  // (tick+1)·step counter — bit-equivalent to `particle.ageTicks + 1` (the
+  // emitter update advances cb_mt once per tick, so at tick T with particle
+  // age T, cb_mt = (T+1)·step). Integer-step commands therefore seed no cb_mt
+  // and read the particle-stage clock instead; non-integer steps keep the
+  // explicit timer. Form B's filter binds t → '0', so the swap only affects
+  // E/move text; particle-token RHS in `update { }` re-route to direct
+  // `move` writes via usesParticleToken (emitter scope has no particles —
+  // emission.ts §4.3).
+  const integerStep = Number.isInteger(speedStep);
+  const tBinding = !integerStep
+    ? 'cb_mt'
+    : speedStep === 1
+      ? '(particle.ageTicks + 1)'
+      : `((particle.ageTicks + 1) * ${fmt(speedStep)})`;
   const reads = new Map<string, string>([
-    ['t', 'cb_mt'],
+    ['t', tBinding],
     ['vx', 'cb_vx'],
     ['vy', 'cb_vy'],
     ['vz', 'cb_vz'],
@@ -1215,7 +1572,9 @@ function translateFlatE(
     }
     const { values, notes } = flattenValues(stmt.values, stmt.targets.length);
     noteFlatten(notes, lineNo, diags, once);
-    const rhsList = values.map((v) => translateExpr(v, ctx));
+    // simplifyExpr: value-preserving strength reduction (^2 → mul, identity
+    // folds) applied only to hot per-particle text — benchmark §2.
+    const rhsList = values.map((v) => translateExpr(simplifyExpr(v), ctx));
     stmt.targets.forEach((target, i) => {
       const rhs = rhsList[i] ?? '0';
       if (VELOCITY_FIELDS.has(target)) {
@@ -1253,12 +1612,20 @@ function translateFlatE(
         // and ignore (aggregated into one info per command below).
         recSeen = true;
       } else {
-        // User-local variable (spec §6.1/§6.3 v1.3): versioned `cb_var_*`
-        // state variable, seeded 0 (unwritten = MOD field default 0);
-        // reserved builtin names lower too (no warning, §6.1).
-        if (!userNames.has(target)) userNames.set(target, userFactory(target));
-        writesU.set(target, rhs);
-        stmtWrites.set(target, userNames.get(target) ?? target);
+        // User-local variable (spec §6.1/§6.3 v1.3): benchmark §3 dead-variable
+        // elimination — a purely constant write inlines the value into every
+        // later read directly (no cb_var_* allocation, no seed, no update
+        // line); a non-constant write allocates the versioned `cb_var_*`
+        // state variable, seeded 0 (unwritten = MOD field default 0).
+        // Reserved builtin names lower too (no warning, §6.1).
+        if (isConstantRhs(rhs)) {
+          writesU.set(target, rhs);
+          stmtWrites.set(target, rhs);
+        } else {
+          if (!userNames.has(target)) userNames.set(target, userFactory(target));
+          writesU.set(target, rhs);
+          stmtWrites.set(target, userNames.get(target) ?? target);
+        }
       }
     });
     // Post-statement: later reads inline the new binding (§6.3 parallel
@@ -1277,50 +1644,73 @@ function translateFlatE(
     );
   }
 
-  // Seed order (flat scope builds streaming-order): cb_v* (all three;
-  // speedExpression present → all seeds 0, §7.4 rule), color vars (seeded
-  // with the head render constants, only when E writes color), user locals,
-  // then `cb_mt` LAST (it precedes `update` in the scope).
-  const seeds: string[] = [
-    'with variable cb_vx 0',
-    'with variable cb_vy 0',
-    'with variable cb_vz 0',
+  // benchmark §3 routing (dead-variable elimination): split the folded final
+  // writes by what the emitted text actually needs. `update { }` keeps only
+  // emitter-level math (cb_v*/cb_c*/cb_var_* chains something still reads);
+  // particle-reading AND purely-constant RHS move to direct per-particle
+  // `move { }` writes built below. String-level tests on the FINAL folded
+  // RHS — cross-axis/cross-color reads inlined by the substitution chain
+  // (stmtWrites → reads.set) keep the particle tokens alive, so a later
+  // "pure-looking" assignment that inlines an earlier particle one is
+  // classified by its actual emitted text.
+  const rhsTexts: string[] = [
+    ...writesV.values(),
+    ...writesC.values(),
+    ...writesU.values(),
+    ...(destroyRhs !== null ? [destroyRhs] : []),
   ];
-  if (writesC.size > 0) {
-    seeds.push(
-      `with variable cb_cr ${fmt(head[0])}`,
-      `with variable cb_cg ${fmt(head[1])}`,
-      `with variable cb_cb ${fmt(head[2])}`,
-      `with variable cb_ca ${fmt(head[3])}`,
-    );
-  }
-  for (const name of userNames.values()) seeds.push(`with variable ${name} 0`);
-  seeds.push('with variable cb_mt 0');
+  const nameReferenced = (name: string): boolean =>
+    rhsTexts.some((t) => new RegExp(`\\b${name}\\b`).test(t));
 
-  // v1.3.5 routing: split the folded final writes by particle-field exposure.
-  // `update { }` keeps emitter-level math only (cb_v*/cb_c* chains, user
-  // locals); particle-reading RHS move to the direct `move { }` writes built
-  // below. String-level test on the FINAL folded RHS — cross-axis/cross-color
-  // reads inlined by the substitution chain (stmtWrites → reads.set) keep the
-  // particle tokens alive, so a later "pure-looking" assignment that inlines
-  // an earlier particle one is classified by its actual emitted text.
   const updateLines: string[] = [];
   const velocityMoves = new Map<string, string>();
-  for (const [axis, rhs] of writesV) {
-    if (usesParticleToken(rhs)) velocityMoves.set(axis.slice(1), rhs);
-    else updateLines.push(`cb_${axis} = ${rhs}`);
-  }
-  for (const key of ['cr', 'cg', 'cb', 'alpha'] as const) {
-    const rhs = writesC.get(key);
-    if (rhs !== undefined && !usesParticleToken(rhs)) {
-      updateLines.push(`cb_${key === 'alpha' ? 'ca' : key} = ${rhs}`);
+  const velVarAxes: string[] = [];
+  const velSeedSet = new Set<string>();
+  for (const axis of ['vx', 'vy', 'vz'] as const) {
+    const cbName = `cb_${axis}`;
+    const raw = writesV.get(axis);
+    if (raw === undefined) {
+      // Never written, but other text may still read the name (reads maps
+      // vx/vy/vz → cb_v*). Keep it declared-and-zero so the reader cannot
+      // dangle; no update line, no move copy (velocity stays 0 either way).
+      if (nameReferenced(cbName)) velSeedSet.add(cbName);
+      continue;
+    }
+    const rhs = stripOuterParens(raw);
+    if (usesParticleToken(rhs)) {
+      // Direct per-particle move write; the chain (if also read by name)
+      // stays seeded-0 (pre-v1.3.6 stale-read quirk preserved).
+      velocityMoves.set(axis.slice(1), rhs);
+      if (nameReferenced(cbName)) velSeedSet.add(cbName);
+    } else if (isConstantRhs(rhs) && !nameReferenced(cbName)) {
+      // Dead variable (benchmark §3): pure constant nobody else reads —
+      // inline into the move write; no seed, no update line, no copy.
+      velocityMoves.set(axis.slice(1), rhs);
+    } else {
+      // Versioned chain: seed + update + `move` copy (or a referenced-but-
+      // direct axis keeps only the seed above).
+      updateLines.push(`cb_${axis} = ${rhs}`);
+      velVarAxes.push(axis.slice(1));
+      velSeedSet.add(cbName);
     }
   }
+
+  const colorVarKeys: string[] = [];
+  for (const key of ['cr', 'cg', 'cb', 'alpha'] as const) {
+    const rhs = writesC.get(key);
+    if (rhs === undefined) continue;
+    const stripped = stripOuterParens(rhs);
+    if (usesParticleToken(stripped) || isConstantRhs(stripped)) continue; // direct move write
+    const varName = key === 'alpha' ? 'ca' : key;
+    colorVarKeys.push(varName);
+    updateLines.push(`cb_${varName} = ${stripped}`);
+  }
+
   for (const [target, rhs] of writesU) {
+    const name = userNames.get(target) ?? target;
     if (usesParticleToken(rhs)) {
       // With-variables are emitter-level: an update line reading particle
       // fields would eval once per tick, not per particle. Approximate to 0.
-      const name = userNames.get(target) ?? target;
       const key = `${DIAG.PARTICLE_STATE}|${name}`;
       if (!once.has(key)) {
         once.add(key);
@@ -1333,30 +1723,59 @@ function translateFlatE(
         );
       }
       updateLines.push(`${name} = 0`);
-    } else {
-      updateLines.push(`${userNames.get(target) ?? target} = ${rhs}`);
+    } else if (userNames.has(target)) {
+      updateLines.push(`${name} = ${stripOuterParens(rhs)}`);
     }
+    // Constant-only locals never allocated a cb_var_*: their value was
+    // inlined into every read at write time — no seed, no update line.
   }
+
+  // Seed order (flat scope builds streaming-order): cb_v* (only axes whose
+  // name survives — written-chain, read-through, or unwritten-but-referenced;
+  // benchmark §3 dead-variable elimination), color vars (seeded with the
+  // head render constants, only channels with a cb_c* chain), user locals,
+  // then `cb_mt` LAST (it precedes `update` in the scope; seeded only for
+  // non-integer speedStep, where it remains the real timer).
+  const seeds: string[] = [];
+  for (const axis of ['vx', 'vy', 'vz'] as const) {
+    if (velSeedSet.has(`cb_${axis}`)) seeds.push(`with variable cb_${axis} 0`);
+  }
+  const headSeed: Record<string, number> = { cr: head[0], cg: head[1], cb: head[2], ca: head[3] };
+  for (const varName of colorVarKeys) {
+    seeds.push(`with variable cb_${varName} ${fmt(headSeed[varName]!)}`);
+  }
+  for (const name of userNames.values()) seeds.push(`with variable ${name} 0`);
+  if (!integerStep) seeds.push('with variable cb_mt 0');
 
   // Member-wise color moves for the flat `move { }` block — only channels E
   // actually writes (unwritten cb_* would otherwise dangle). Whole `color =`
   // mixed with `color.a =` in one block reports issue.duplicate, so member-only
-  // assignments are the accepted form (probes g1/g3). Particle-reading channels
-  // (v1.3.5) skip the cb_c* variable round-trip and assign the engine field
-  // directly — `color.<member>` is a particle attribute legal in `move { }`.
+  // assignments are the accepted form (probes g1/g3). Particle-reading (v1.3.5)
+  // and purely-constant (benchmark §3) channels skip the cb_c* variable
+  // round-trip and assign the engine field directly — `color.<member>` is a
+  // particle attribute legal in `move { }`.
   const colorMoves: string[] = [];
   for (const key of ['cr', 'cg', 'cb', 'alpha'] as const) {
     const rhs = writesC.get(key);
     if (rhs === undefined) continue;
+    const stripped = stripOuterParens(rhs);
     const member = key === 'alpha' ? 'a' : key.slice(1); // cr→r, cg→g, cb→b
     colorMoves.push(
-      usesParticleToken(rhs)
-        ? `color.${member} = ${rhs}`
+      usesParticleToken(stripped) || isConstantRhs(stripped)
+        ? `color.${member} = ${stripped}`
         : `color.${member} = cb_${key === 'alpha' ? 'ca' : key}`,
     );
   }
 
-  return { updateLines, seeds, destroyRhs, colorWritten: writesC.size > 0, colorMoves, velocityMoves };
+  return {
+    updateLines,
+    seeds,
+    destroyRhs: destroyRhs !== null ? stripOuterParens(destroyRhs) : null,
+    colorWritten: writesC.size > 0,
+    colorMoves,
+    velocityMoves,
+    velVarAxes,
+  };
 }
 
 /**
@@ -1383,20 +1802,21 @@ function emitConditionalFlat(args: {
   particle: string;
   head: [number, number, number, number];
   lifeClause: string | null;
+  /** Benchmark §4 (optimized mode only): a surface cut `abs(<axis> - f) < eps`
+   *  — the grid is already collapsed along <axis>, and fStr (predicate-bind
+   *  translation, outer parens stripped) rides a birth-time
+   *  `pos.<axis> = fStr` spawn write that re-injects the surface. */
+  surface: { axis: 'x' | 'y' | 'z'; fStr: string } | null;
 }): EmitOutcome {
   const { unit, lineNo, diags, opts, randomState, once } = args;
-  const parts: string[] = [
-    `pdraw particle emitter ${args.name} at ${args.posTokens[0]} ${args.posTokens[1]} ${args.posTokens[2]}`,
-    `sample grid from ${args.gridFrom} to ${args.gridTo} step ${fmt(unit.step)}`,
-  ];
-  // §7.3: the current visitor grammar takes flat-emitter culling formulas as
-  // quoted arguments (`filter "expr"`), see ParticleViewer test/preview.test.ts.
-  // v1.3.5: `filter` is an optional section — a bare `null` predicate (MOD
-  // full-point semantics) omits it entirely instead of culling everything.
-  if (args.PRED !== null) parts.push(`filter "${args.PRED}"`);
+  const integerStep = Number.isInteger(unit.speedStep ?? 1);
+
   let destroyRhs: string | null = null;
   let colorMoves: string[] = [];
   let velocityMoves: Map<string, string> = new Map();
+  let velVarAxes: string[] = [];
+  let seeds: string[] = [];
+  let updateLines: string[] = [];
   if (args.hasE) {
     const eRes = translateFlatE(
       parseExpression(unit.expression ?? ''),
@@ -1406,22 +1826,84 @@ function emitConditionalFlat(args: {
       randomState,
       once,
       args.head,
+      unit.speedStep ?? 1,
     );
-    // Space-joined (NOT `;`-joined): the flat section reader consumes bare
-    // tokens between sections; a stray `;` after a numeric argument hard-fails
-    // (probe d1). `;` remains the statement separator INSIDE { } blocks only.
-    parts.push(eRes.seeds.join(' '));
-    // E first, then the t-advance (§7.4 order rule: E reads the old cb_mt,
-    // matching MOD `data.t = moveT`-first semantics). speedStep default 1,
-    // same as translateSpeedChain.
-    const updateBody = [
-      ...eRes.updateLines,
-      `cb_mt = cb_mt + ${fmt(unit.speedStep ?? 1)}`,
-    ];
-    parts.push(`update { ${updateBody.join('; ')} }`);
     destroyRhs = eRes.destroyRhs;
     colorMoves = eRes.colorMoves;
     velocityMoves = eRes.velocityMoves;
+    velVarAxes = eRes.velVarAxes;
+    seeds = eRes.seeds;
+    updateLines = eRes.updateLines;
+  }
+
+  // Benchmark §3: the whole `update { … }` section is gated — emitted only
+  // when something survives at the emitter level (a chain write line) or the
+  // step is non-integer (the cb_mt timer must still advance). The gate also
+  // drives CSE safety: ParticleViewer evaluates EVERY `let` binding eagerly
+  // in EMITTER scope only while an update section runs (emission.ts
+  // withLets(command, emitterClock(…)) — no particle fields there), so
+  // particle-token lets are liftable only when no update section emits.
+  const hasUpdateSection = updateLines.length > 0 || !integerStep;
+
+  // CSE pool (§3): every final translated string that gets emitted — the
+  // predicate, the surface formula, per-axis direct velocity RHS, the color
+  // move lines, the update lines, and the destroy predicate. Index bookkeeping
+  // lets each section rebuild from the pool after CSE rewrote it in place.
+  const pool: string[] = [];
+  const predIdx = args.PRED !== null ? pool.push(args.PRED) - 1 : -1;
+  const surfIdx = args.surface !== null ? pool.push(args.surface.fStr) - 1 : -1;
+  const velIdx = new Map<string, number>();
+  for (const axis of AXIS_NAMES) {
+    const direct = velocityMoves.get(axis);
+    if (direct !== undefined) velIdx.set(axis, pool.push(direct) - 1);
+  }
+  const colorIdx = colorMoves.map((line) => pool.push(line) - 1);
+  const updateIdx = updateLines.map((line) => pool.push(line) - 1);
+  const destroyIdx = destroyRhs !== null ? pool.push(destroyRhs) - 1 : -1;
+  const lets = applyCSE(pool, !hasUpdateSection);
+
+  // Section order is free: the emitter.ts section loop (`input.choice(sections)`)
+  // accepts any order; only non-repeatable sections (at/sample/filter/look/life/
+  // rate/max/burst/…) are `once()`-gated, while let/spawn/move/with/update/both
+  // repeat. Emitted order: header → sample → let → spawn → filter → with seeds
+  // → update → move → look → life → rate → burst.
+  const parts: string[] = [
+    `pdraw particle emitter ${args.name} at ${args.posTokens[0]} ${args.posTokens[1]} ${args.posTokens[2]}`,
+    `sample grid from ${args.gridFrom} to ${args.gridTo} step ${fmt(unit.step)}`,
+  ];
+  if (lets.length > 0) {
+    parts.push(`let { ${lets.map(([n, body]) => `${n} = ${body}`).join('; ')} }`);
+  }
+  if (surfIdx >= 0) {
+    // §4: spawn writes run at birth BEFORE the birth-time filter (emission.ts
+    // birth()), so the collapsed filter's surface conjunct re-evaluates at
+    // |0| < eps — true — and the remaining conjuncts cull exactly as before.
+    // The filter TEXT is byte-identical to the faithful mode, so the optimized
+    // output can never emit validate-failing syntax.
+    parts.push(
+      `spawn { pos.${args.surface!.axis} = ${stripOuterParens(pool[surfIdx]!)} }`,
+    );
+  }
+  // §7.3: the current visitor grammar takes flat-emitter culling formulas as
+  // quoted arguments (`filter "expr"`), see ParticleViewer test/preview.test.ts.
+  // v1.3.5: `filter` is an optional section — a bare `null` predicate (MOD
+  // full-point semantics) omits it entirely instead of culling everything.
+  const PRED = predIdx >= 0 ? pool[predIdx]! : null;
+  if (PRED !== null) parts.push(`filter "${PRED}"`);
+  // Space-joined (NOT `;`-joined): the flat section reader consumes bare
+  // tokens between sections; a stray `;` after a numeric argument hard-fails
+  // (probe d1). `;` remains the statement separator INSIDE { } blocks only.
+  if (seeds.length > 0) parts.push(seeds.join(' '));
+  if (hasUpdateSection) {
+    // E first, then the t-advance (§7.4 order rule: E reads the old cb_mt,
+    // matching MOD `data.t = moveT`-first semantics). speedStep default 1,
+    // same as translateSpeedChain. Benchmark §3: the advance rides ONLY for
+    // non-integer steps — integer-step commands read particle.ageTicks in the
+    // E/move text instead (parity: at tick T with particle age T, the old
+    // cb_mt = (T+1)·step ≡ ageTicks + 1 for integer step).
+    const updateBody = updateIdx.map((i) => pool[i]!);
+    if (!integerStep) updateBody.push(`cb_mt = cb_mt + ${fmt(unit.speedStep ?? 1)}`);
+    parts.push(`update { ${updateBody.join('; ')} }`);
   }
 
   const moveStmts: string[] = [];
@@ -1429,7 +1911,7 @@ function emitConditionalFlat(args: {
     // E-written color channels ride the move block as member-wise assignments
     // (flat look carries only the static spawn-frame color; `update { }` may
     // target declared variables only — output fields hard-fail there).
-    moveStmts.push(...colorMoves);
+    for (const i of colorIdx) moveStmts.push(pool[i]!);
     for (const axis of AXIS_NAMES) {
       // §7.3 (v1.3.4): move copies the cb_v* speed variables into the engine
       // velocity registers EVERY tick per particle; the engine integrates
@@ -1437,12 +1919,15 @@ function emitConditionalFlat(args: {
       // position integration is retired (frame-rate dependent, wrong scale).
       // v1.3.5: axes whose final RHS reads particle fields bypass the cb_v*
       // layer (update is emitter-level) and assign the field directly.
-      const direct = velocityMoves.get(axis);
-      moveStmts.push(
-        direct !== undefined
-          ? `velocity.${axis} = ${direct}`
-          : `velocity.${axis} = cb_v${axis}`,
-      );
+      // Benchmark §3: an axis with neither a direct write nor a surviving
+      // cb_v chain gets NO move line — the engine velocity register stays at
+      // its default 0, exactly the value the old zero-seeded copy wrote.
+      const vi = velIdx.get(axis);
+      if (vi !== undefined) {
+        moveStmts.push(`velocity.${axis} = ${pool[vi]!}`);
+      } else if (velVarAxes.includes(axis)) {
+        moveStmts.push(`velocity.${axis} = cb_v${axis}`);
+      }
     }
   } else if (!(args.sp[0] === 0 && args.sp[1] === 0 && args.sp[2] === 0)) {
     // Static speed3 (no speedExpression): inline constant velocity per axis
@@ -1451,8 +1936,8 @@ function emitConditionalFlat(args: {
       moveStmts.push(`velocity.${axis} = ${fmt(args.sp[i] ?? 0)}`);
     }
   }
-  if (destroyRhs !== null) {
-    moveStmts.push(`scale = (((${destroyRhs}) != 0) ? 0 : 1)`);
+  if (destroyIdx >= 0) {
+    moveStmts.push(`scale = (((${pool[destroyIdx]}) != 0) ? 0 : 1)`);
   }
   if (moveStmts.length > 0) parts.push(`move { ${moveStmts.join('; ')} }`);
 
@@ -1510,48 +1995,9 @@ function emitConditional(
     pushDiag(diags, lineNo, DIAG.NSTEP, 'warning', `step=${fmt(unit.step)} <= 0; command skipped`);
     return { kind: 'skip', reason: 'step <= 0 (W-NSTEP)' };
   }
-  const [rx, ry, rz] = unit.range;
-  const grid = (r: number, step: number) => {
-    const n = 2 * Math.max(0, Math.floor(Math.abs(r) / step + 1e-9)) + 1;
-    // Snap aligned-endpoint arithmetic: -0.6 + 12*0.1 lands on
-    // 0.6000000000000002 in binary float; emit the intended 0.6 (cosmetic,
-    // 1e-12 tolerance is far below the step quantum 0.1).
-    const snap = (v: number) => {
-      const s = Math.round(v * 1e12) / 1e12;
-      return s === 0 ? 0 : s;
-    };
-    return { n, from: snap(-r), to: snap(-r + (n - 1) * step) };
-  };
-  const gx = grid(rx, unit.step);
-  const gy = grid(ry, unit.step);
-  const gz = grid(rz, unit.step);
-  const cells = gx.n * gy.n * gz.n;
-  if (cells > GRID_HARD_CELLS) {
-    pushDiag(
-      diags,
-      lineNo,
-      DIAG.GRIDHUGE,
-      'warning',
-      `grid cells ${cells} > ${GRID_HARD_CELLS}; command skipped`,
-    );
-    return { kind: 'skip', reason: `grid too large (${cells} cells)` };
-  }
-  if (cells > GRID_WARN_CELLS) {
-    pushDiag(
-      diags,
-      lineNo,
-      DIAG.GRIDBIG,
-      'info',
-      `grid cells ${cells} > ${GRID_WARN_CELLS}; single-command emission — verify server performance`,
-    );
-  }
-
-  const particle = particleRef(unit.particle, lineNo, diags, once);
-  const head: [number, number, number, number] = unit.color ?? [1, 1, 1, 1];
-  const hasE = unit.expression !== undefined && unit.expression !== '';
-
-  // Predicate: parse once; the reference set + motion state decide Form A
-  // eligibility (§7.3 L403-406).
+  // Predicate: parse once, BEFORE the grid is built — benchmark §4's surface-
+  // cut detection needs the AST to decide the effective grid. The reference
+  // set + motion state decide Form A eligibility (§7.3 L403-406).
   // v1.3.5: bare `null` predicate = MOD full-point semantics (wiki examples:
   // 「null 表达式 = 全点生成」). Translating the identifier `null` as const 0
   // would emit `where (0 != 0)` — culling EVERY point, inverting the
@@ -1575,6 +2021,66 @@ function emitConditional(
       return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
     }
   }
+  const hasE = unit.expression !== undefined && unit.expression !== '';
+
+  // Benchmark §4 (optimized mode only): an explicit surface conjunction
+  // `abs(<axis> - f(<other two axes>)) < eps` with eps ≤ step·0.55 describes a
+  // 2D sheet that the 3D grid currently samples WITH HOLES through. Collapse
+  // the grid along <axis> (effective radius 0 → a single slice) and re-inject
+  // the surface as a birth-time `pos.<axis> = f(...)` spawn write: spawn writes
+  // run at birth BEFORE the birth-time filter (emission.ts birth()), so the
+  // collapsed filter's surface conjunct re-evaluates at |0| < eps — true — and
+  // the remaining conjuncts cull exactly as before. The filter TEXT is
+  // byte-identical to the faithful mode, so optimized output can never emit
+  // syntax that would fail validation. Form B only (hasE): Form A's compose has
+  // no motion phase to hang a spawn write on, and its where-clause already
+  // culls the same cells natively.
+  const surface =
+    opts.mode === 'optimized' && hasE && predAst !== null
+      ? detectSurfaceCut(predAst, unit.step)
+      : null;
+
+  const [rx, ry, rz] = unit.range;
+  const grid = (r: number, step: number) => {
+    const n = 2 * Math.max(0, Math.floor(Math.abs(r) / step + 1e-9)) + 1;
+    // Snap aligned-endpoint arithmetic: -0.6 + 12*0.1 lands on
+    // 0.6000000000000002 in binary float; emit the intended 0.6 (cosmetic,
+    // 1e-12 tolerance is far below the step quantum 0.1).
+    const snap = (v: number) => {
+      const s = Math.round(v * 1e12) / 1e12;
+      return s === 0 ? 0 : s;
+    };
+    return { n, from: snap(-r), to: snap(-r + (n - 1) * step) };
+  };
+  // §4: on a detected surface axis the grid collapses to a single slice
+  // (r = 0 → n = 1, from = to = 0); the caps below measure the REDUCED count.
+  const gx = grid(surface !== null && surface.axisIndex === 0 ? 0 : rx, unit.step);
+  const gy = grid(surface !== null && surface.axisIndex === 1 ? 0 : ry, unit.step);
+  const gz = grid(surface !== null && surface.axisIndex === 2 ? 0 : rz, unit.step);
+  const cells = gx.n * gy.n * gz.n;
+  if (cells > GRID_HARD_CELLS) {
+    pushDiag(
+      diags,
+      lineNo,
+      DIAG.GRIDHUGE,
+      'warning',
+      `grid cells ${cells} > ${GRID_HARD_CELLS}; command skipped`,
+    );
+    return { kind: 'skip', reason: `grid too large (${cells} cells)` };
+  }
+  if (cells > GRID_WARN_CELLS) {
+    pushDiag(
+      diags,
+      lineNo,
+      DIAG.GRIDBIG,
+      'info',
+      `grid cells ${cells} > ${GRID_WARN_CELLS}; single-command emission — verify server performance`,
+    );
+  }
+
+  const particle = particleRef(unit.particle, lineNo, diags, once);
+  const head: [number, number, number, number] = unit.color ?? [1, 1, 1, 1];
+
   const predIds = new Set<string>();
   if (predAst !== null) collectIds(predAst, predIds);
   const sp: [number, number, number] = unit.speed ?? [0, 0, 0];
@@ -1634,10 +2140,19 @@ function emitConditional(
   }
   const predCtx = makeCtx(predReads, lineNo, once, diags, opts, randomState);
   let PRED: string | null = null;
+  let surfaceF: string | null = null;
   if (predAst !== null) {
     let predSrc: string | null = null;
     for (const stmt of predProgram) {
-      if (stmt.k === 'expr') predSrc = translateExpr(stmt.e, predCtx);
+      if (stmt.k === 'expr') {
+        // Benchmark §2/§3: value-preserving simplification (^2 → mul, constant
+        // folding, redundant outer parens) BEFORE binding — gives the filter
+        // and the CSE pool their `(pos.x*pos.x)` shapes (benchmark problem 1:
+        // the filter gets at least the x²/z² strength reduction). simplifyExpr
+        // preserves the top-level node kind/op, so predicateSource's
+        // comparison-vs-`!= 0` quirk handling is unaffected.
+        predSrc = translateExpr(simplifyExpr(stmt.e), predCtx);
+      }
     }
     if (predSrc === null) {
       // Unreachable after the predAst check above; keeps the type narrowing.
@@ -1651,6 +2166,14 @@ function emitConditional(
       return { kind: 'skip', reason: 'predicate has no expression (W-EXPR-PARSE)' };
     }
     PRED = predicateSource(predAst, predSrc);
+    if (surface !== null) {
+      // Surface formula in the SAME predicate bind context (x/y/z → pos.*,
+      // dis/s1/s2 → initial.pos.*), simplified for the same reason. Paren
+      // stripping is safe here: the value rides a `spawn { pos.<axis> = … }`
+      // assignment, never a quoted filter where outer parens are load-bearing
+      // (`((A) && (B)) != 0`).
+      surfaceF = stripOuterParens(translateExpr(simplifyExpr(surface.f), predCtx));
+    }
   }
 
   const name = `cb_cond_${lineNo}`;
@@ -1692,6 +2215,10 @@ function emitConditional(
     particle,
     head,
     lifeClause,
+    surface:
+      surface !== null && surfaceF !== null
+        ? { axis: surface.axisName, fStr: surfaceF }
+        : null,
   });
 }
 

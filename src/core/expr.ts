@@ -557,6 +557,126 @@ export function collectIds(e: Expr, out: Set<string>): void {
 }
 
 // ---------------------------------------------------------------------------
+// Algebraic simplification pre-pass (benchmark §2: strength reduction +
+// constant folding). Applied at translation entry points that feed hot
+// per-particle/per-tick text (conditional predicate, flat-E right-hand
+// sides); the block/parameter/static translators keep the raw AST so their
+// output stays byte-identical.
+// ---------------------------------------------------------------------------
+
+/** Calls that must not be duplicated or rearranged: non-deterministic
+ *  (random()/rand()/hash()) or unbounded-magnitude (noise()/fbm()) sources.
+ *  `hasRandom` only knows `random`; these guards are deliberately broader. */
+const NON_SIMPLIFIABLE_CALLS = new Set(['random', 'rand', 'hash', 'noise', 'fbm']);
+
+export function hasNonsimplifiableCall(e: Expr): boolean {
+  switch (e.k) {
+    case 'num':
+    case 'id':
+      return false;
+    case 'un':
+      return hasNonsimplifiableCall(e.e);
+    case 'bin':
+      return hasNonsimplifiableCall(e.a) || hasNonsimplifiableCall(e.b);
+    case 'tern':
+      return hasNonsimplifiableCall(e.c) || hasNonsimplifiableCall(e.a) || hasNonsimplifiableCall(e.b);
+    case 'call':
+      return NON_SIMPLIFIABLE_CALLS.has(e.name) || e.args.some(hasNonsimplifiableCall);
+    case 'tuple':
+      return e.items.some(hasNonsimplifiableCall);
+  }
+}
+
+/** True when multiplying a subtree by 0 is guaranteed to yield 0. Rejects
+ *  division, exponentiation and any call inside the subtree: `0 * Infinity`
+ *  and `0 * NaN` are NaN, and those values can only arise through /, ^ or a
+ *  function call (plain +,-,* on finite literals stays finite). */
+function isZeroSafe(e: Expr): boolean {
+  switch (e.k) {
+    case 'num':
+    case 'id':
+      return true;
+    case 'un':
+      return isZeroSafe(e.e);
+    case 'bin':
+      if (e.op === '/' || e.op === '^') return false;
+      return isZeroSafe(e.a) && isZeroSafe(e.b);
+    case 'tern':
+      return isZeroSafe(e.c) && isZeroSafe(e.a) && isZeroSafe(e.b);
+    case 'call':
+      return false;
+    case 'tuple':
+      return e.items.every(isZeroSafe);
+  }
+}
+
+/**
+ * Value-preserving algebraic simplification, bottom-up:
+ *  - `base^2` → `base * base` when the exponent is the literal 2 and the
+ *    base contains no non-simplifiable call (IEEE: `pow(x,2)` and `x*x`
+ *    agree bit-for-bit for every finite x, and Inf/NaN/±0 map identically);
+ *  - `0+e`, `e+0`, `e-0` → `e`; `0-e` → `-e` (exact: `0-e === -e` in IEEE);
+ *  - `1*e`, `e*1`, `e/1` → `e` (exact for all finite/Inf/NaN inputs);
+ *  - `0*e` → `0` only when `isZeroSafe(e)` (see above);
+ *  - unary `+e` → `e` (the `(+…)` wrapper is pure noise); unary `-`/`!` kept.
+ * The result is a fresh tree; inputs are never mutated.
+ */
+export function simplifyExpr(e: Expr): Expr {
+  switch (e.k) {
+    case 'num':
+    case 'id':
+      return e;
+    case 'un': {
+      const inner = simplifyExpr(e.e);
+      if (e.op === '+') return inner;
+      return { k: 'un', op: e.op, e: inner };
+    }
+    case 'bin': {
+      const a = simplifyExpr(e.a);
+      const b = simplifyExpr(e.b);
+      const aNum = a.k === 'num' ? a : undefined;
+      const bNum = b.k === 'num' ? b : undefined;
+      switch (e.op) {
+        case '^':
+          if (bNum !== undefined && bNum.v === 2 && !hasNonsimplifiableCall(a)) {
+            return { k: 'bin', op: '*', a, b: a };
+          }
+          return { k: 'bin', op: '^', a, b };
+        case '+':
+          if (aNum !== undefined && aNum.v === 0) return b;
+          if (bNum !== undefined && bNum.v === 0) return a;
+          return { k: 'bin', op: '+', a, b };
+        case '-':
+          if (bNum !== undefined && bNum.v === 0) return a;
+          if (aNum !== undefined && aNum.v === 0) return { k: 'un', op: '-', e: b };
+          return { k: 'bin', op: '-', a, b };
+        case '*':
+          if (aNum !== undefined && aNum.v === 1) return b;
+          if (bNum !== undefined && bNum.v === 1) return a;
+          if (
+            (aNum !== undefined && aNum.v === 0 && isZeroSafe(b)) ||
+            (bNum !== undefined && bNum.v === 0 && isZeroSafe(a))
+          ) {
+            return { k: 'num', text: '0', v: 0 };
+          }
+          return { k: 'bin', op: '*', a, b };
+        case '/':
+          if (bNum !== undefined && bNum.v === 1) return a;
+          return { k: 'bin', op: '/', a, b };
+        default:
+          return { k: 'bin', op: e.op, a, b };
+      }
+    }
+    case 'tern':
+      return { k: 'tern', c: simplifyExpr(e.c), a: simplifyExpr(e.a), b: simplifyExpr(e.b) };
+    case 'call':
+      return { k: 'call', name: e.name, args: e.args.map(simplifyExpr) };
+    case 'tuple':
+      return { k: 'tuple', items: e.items.map(simplifyExpr) };
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Translation to pdraw formulas (spec §6.1)
 // ---------------------------------------------------------------------------
 
@@ -581,7 +701,7 @@ export interface TranslateCtx {
  * them outside compose lengths; unknown calls still pass through verbatim +
  * W-UNKNOWN-ID so engine rejection stays visible.
  */
-const PASSTHROUGH_CALLS = new Set([
+export const PASSTHROUGH_CALLS = new Set([
   'abs', 'acos', 'asin', 'atan', 'atan2', 'ceil', 'cos', 'exp', 'floor',
   'log', 'max', 'min', 'pow', 'round', 'sign', 'sin', 'sqrt', 'tan', 'ln',
   'int', 'float', 'bool', 'clamp', 'mix', 'fract', 'mod', 'step', 'smoothstep',
