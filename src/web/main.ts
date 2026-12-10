@@ -226,8 +226,28 @@ function currentOutcome(): CompileOutcome | null {
 
 /* ---------------------------------------------------------------- gutter */
 
+const sourceLineMirror = document.createElement('div');
+sourceLineMirror.className = 'source-line-mirror';
+sourceLineMirror.setAttribute('aria-hidden', 'true');
+editorShell.appendChild(sourceLineMirror);
+
 function updateGutter(): void {
-  fillGutter(gutterEl, gutterCount(sourceEl.value));
+  const lines = sourceEl.value.split('\n');
+  fillGutter(gutterEl, lines.length);
+  const fragment = document.createDocumentFragment();
+  const rows = lines.map((line) => {
+    const row = document.createElement('div');
+    row.textContent = line || '\u00a0';
+    fragment.appendChild(row);
+    return row;
+  });
+  sourceLineMirror.style.width = `${sourceEl.clientWidth}px`;
+  sourceLineMirror.appendChild(fragment);
+  const heights = rows.map((row) => row.getBoundingClientRect().height);
+  sourceLineMirror.replaceChildren();
+  heights.forEach((height, index) => {
+    (gutterEl.children[index] as HTMLElement).style.height = `${height}px`;
+  });
   syncGutterScroll();
 }
 
@@ -236,6 +256,8 @@ function syncGutterScroll(): void {
 }
 
 sourceEl.addEventListener('scroll', syncGutterScroll);
+new ResizeObserver(updateGutter).observe(sourceEl);
+void document.fonts.ready.then(updateGutter);
 
 /** Select + scroll to a source line and briefly flash its gutter number. */
 function gotoSourceLine(lineNo: number): void {
@@ -246,8 +268,9 @@ function gotoSourceLine(lineNo: number): void {
   const end = start + (lines[idx] ?? '').length;
   sourceEl.focus();
   sourceEl.setSelectionRange(start, end);
-  const lineHeight = Number.parseFloat(getComputedStyle(sourceEl).lineHeight);
-  const target = idx * (Number.isFinite(lineHeight) ? lineHeight : 20) - sourceEl.clientHeight / 3;
+  const row = gutterEl.children[idx];
+  if (!(row instanceof HTMLElement)) return;
+  const target = row.offsetTop - sourceEl.clientHeight / 3;
   sourceEl.scrollTop = Math.max(0, target);
   syncGutterScroll();
   flashGutterLine(idx);

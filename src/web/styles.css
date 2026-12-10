@@ -424,6 +424,24 @@ code { font-family: var(--mono); font-size: 0.92em; }
   100% { background: transparent; color: inherit; }
 }
 
+.editor-shell textarea, .source-line-mirror {
+  font-family: var(--mono);
+  font-size: var(--font-size);
+  line-height: var(--line-h);
+  padding: 10px 12px;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  tab-size: 2;
+}
+
+.source-line-mirror {
+  position: absolute;
+  top: 0;
+  left: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+
 .editor-shell textarea {
   flex: 1;
   min-width: 0;
@@ -432,13 +450,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
   background: transparent;
   color: var(--text);
   caret-color: var(--accent);
-  font-family: var(--mono);
-  font-size: var(--font-size);
-  line-height: var(--line-h);
-  padding: 10px 12px;
-  white-space: pre;
   overflow: auto;
-  tab-size: 2;
 }
 .editor-shell textarea:focus-visible, .output-scroll:focus-visible { outline-offset: -2px; }
 
