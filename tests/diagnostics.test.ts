@@ -54,22 +54,22 @@ describe('W-UNKNOWN-ID', () => {
     const src = paramLine('parameter', 'x=weird(1)');
     const r = transpileDetailed(src);
     const d = find(src, DIAG.UNKNOWN_ID);
-    expect(d!.message).toBe("unknown function 'weird()' has no target equivalent; emitted as 0");
+    expect(d!.message).toBe("unknown function 'weird()' has no binding in target scope; emitted as 0");
     expect(r.output.split('\n').some((line) => !line.startsWith('#') && line.includes('weird('))).toBe(false);
   });
 
-  it('write to a user-local name in a static expression lowers to a cb_var let, no warning', () => {
-    const src = paramLine('parameter', 'qq=1');
+  it('a reused local in a static expression uses a native let without warning', () => {
+    const src = paramLine('parameter', 'qq=cos(t);x=qq');
     const r = transpileDetailed(src);
     expect(find(src, DIAG.UNKNOWN_ID)).toBeUndefined(); // §6.3: writes never warn
-    expect(r.output).toContain('let cb_var_qq_1 = 1;');
+    expect(r.output).toContain('let { cb_tmp_qq_1 = cos(sample.u) }');
   });
 
   it('unused writes to user-local names in speed expressions are removed', () => {
     const src = tickLine('qq=1');
     const r = transpileDetailed(src);
     expect(find(src, DIAG.UNKNOWN_ID)).toBeUndefined();
-    expect(r.output).not.toContain('cb_var_qq_1');
+    expect(r.output).not.toContain('cb_tmp_qq_1');
   });
 });
 
@@ -131,28 +131,24 @@ describe('field-context diagnostics', () => {
     expect(find(polarSrc, DIAG.NOPOS)).toBeUndefined();
   });
 
-  it("writing 't' in a static context is read-only with the cb_t message", () => {
+  it("rejects writing 't' in a parameter expression", () => {
     const src = paramLine('parameter', 't=2');
     const d = find(src, DIAG.RO_T);
     expect(d!.severity).toBe('warning');
-    expect(d!.message).toBe("write to read-only 't' ignored (cb_t is the parameter sample time)");
+    expect(d!.message).toBe("write to read-only parameter 't' ignored");
   });
 
-  it("writing 't' in a speed context gets the cb_mt-reset message", () => {
+  it("rejects writing 't' in a motion expression", () => {
     const src = tickLine('t=2');
     const d = find(src, DIAG.RO_T);
-    expect(d!.message).toBe("write to read-only 't' ignored; cb_mt resets each command run");
+    expect(d!.message).toBe("write to read-only motion 't' ignored");
   });
 
-  it('destroy writes are approximated as scale=0 with W-DESTROY', () => {
+  it('destroy writes use native removal and retire W-DESTROY', () => {
     const src = tickLine('destroy=1');
     const r = transpileDetailed(src);
-    const d = find(src, DIAG.DESTROY);
-    expect(d!.severity).toBe('warning');
-    expect(d!.message).toBe(
-      'destroy write approximated as scale=0 in frame phase (particles are not removed)',
-    );
-    expect(r.output).toContain('scale = (((1) != 0) ? 0 : 1);');
+    expect(find(src, DIAG.DESTROY)).toBeUndefined();
+    expect(r.output).toContain('kill "(particle.ageTicks > 0 && (1) != 0)"');
   });
 
   it('a parameter expression that writes no position field is W-NOPOS (info)', () => {
@@ -189,14 +185,14 @@ describe('W-RANDOM seeding', () => {
 
   it('salts are seed+occurrence: 999 → 1000 then 1001', () => {
     const r = transpileDetailed(`${lineA}\n${lineB}`, { seed: 999 });
-    expect(r.output).toContain('rand((sample.index) * 7919 + 1000)');
-    expect(r.output).toContain('rand((sample.index) * 7919 + 1001)');
+    expect(r.output).toContain('rand(sample.index * 7919 + 1000 + (particle.ageTicks - 1) * 65537)');
+    expect(r.output).toContain('rand(sample.index * 7919 + 1001 + (particle.ageTicks - 1) * 65537)');
   });
 
   it('default seed 20240613 → 20240614 then 20240615', () => {
     const r = transpileDetailed(`${lineA}\n${lineB}`);
-    expect(r.output).toContain('rand((sample.index) * 7919 + 20240614)');
-    expect(r.output).toContain('rand((sample.index) * 7919 + 20240615)');
+    expect(r.output).toContain('rand(sample.index * 7919 + 20240614 + (particle.ageTicks - 1) * 65537)');
+    expect(r.output).toContain('rand(sample.index * 7919 + 20240615 + (particle.ageTicks - 1) * 65537)');
   });
 });
 
@@ -230,10 +226,7 @@ describe('parser diagnostics', () => {
     const tail = r.find((d) => d.code === DIAG.ARGTAIL);
     expect(tail).toBeDefined();
     expect(tail!.message).toBe('ignored trailing arguments: EXTRA');
-    // the group before it still warns (DEV-D8)
-    expect(r.find((d) => d.code === DIAG.GROUP)!.message).toBe(
-      "group argument 'ring1' has no /pdraw equivalent; ignored (DEV-D8)",
-    );
+    expect(r.find((d) => d.code === DIAG.GROUP)).toBeUndefined();
   });
 
   it('the "null" group sentinel is dropped silently', () => {
@@ -263,7 +256,7 @@ describe('grid diagnostics', () => {
     const r = transpileDetailed(src);
     const age0 = r.diagnostics.filter((d) => d.code === DIAG.AGE0);
     expect(age0).toHaveLength(1);
-    expect(age0[0]!.message).toBe('age=0 → vanilla default age; life clause omitted');
+    expect(age0[0]!.message).toBe('age omitted or 0; ParticleDrawing default lifetime used');
     expect(r.output.split('\n').filter((l) => l.startsWith('pdraw'))[0]).not.toContain(' life ');
   });
 });

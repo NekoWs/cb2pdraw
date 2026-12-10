@@ -5,7 +5,7 @@ Standalone TypeScript transpiler from legacy particle MOD command lines
 `/particlex` hyphenated families) to [ParticleDrawing](https://github.com/lxsgaming/VulcanCalibrator)
 `/pdraw` mcfunction command blocks.
 
-- **Spec-first**: `docs/pdraw-target-spec.md` (v1.3.7) is the source of truth.
+- **Spec-first**: `docs/pdraw-target-spec.md` (v1.4.0) defines the compiler contract.
   Any codegen text change goes through a spec edit + version bump + golden
   revalidation (spec §12). Diagnostic codes are stable and append-only.
 - **Deterministic**: fixed default seed `20240613`; the same input always
@@ -24,17 +24,17 @@ src/
     commands.ts      lexer, line classifier, per-family parsers, IR units
     expr.ts          MOD expression language: lexer, parser, tuples,
                      constant evaluation, pdraw formula translator
-    codegen.ts       /pdraw emitter (normal / conditional-grid / streaming
-                     parameter / tick-parameter units, diagnostics-as-comments)
+    codegen.ts       native emitter and compose lowering, formula bindings,
+                     finite emission schedules and grid pruning
     diagnostics.ts   stable diagnostic code catalog (DIAG.*)
     format.ts        number formatting helpers
   cli/             thin CLI wrapper (exit codes 0/1/2, --json mode)
   web/             browser workbench — pure logic in lib/, DOM wiring in
                    main.ts, theme in styles.css, Vite entry index.html
 docs/
-  pdraw-target-spec.md   the normative spec (v1.3.7)
+  pdraw-target-spec.md   the normative spec (v1.4.0)
 fixtures/
-  sample.mcfunction      57-line fixture exercising every diagnostic path
+  sample.mcfunction      multi-family compilation and diagnostic fixture
 tests/                   Vitest suites (parser, expressions, codegen,
                          diagnostic catalog, golden output lock, web lib)
 ```
@@ -67,7 +67,7 @@ cb2pdraw <input.mcfunction> [options]
 cb2pdraw - [options]        (read script from stdin)
 
   -o, --out <file>   write output to <file> (default: stdout)
-  --mode <mode>      'faithful' (default) or 'optimized' (state elimination and exact grid pruning)
+  --mode <mode>      'faithful' (default) or 'optimized' (exact grid and surface pruning)
   --seed <n>         deterministic seed for random() (default 20240613)
   --json             print TranspileResult JSON instead of mcfunction text
   -h, --help         show this help
@@ -101,10 +101,15 @@ npm run build:web      # static site → dist-web/ (open index.html directly)
 - **Output panel**: preview with ParticleViewer, copy the current format, or
   download a Java datapack-compatible `.mcfunction` with one command per line.
 
-The compiler removes unused emitter state. Optimized mode can prune empty grid
-layers or collapse a thin flat-emitter surface after verifying the surviving
-count in each column. A collapsed surface uses its calculated birth height
-and can finish spawning sooner.
+The compiler uses ParticleDrawing's native sampling, birth filters, movement,
+particle state and removal. Tick parameters emit each sample once at the
+requested pace. Dynamic RGBA keeps the original channel precision. Legacy
+group labels and unconditional group removal use native emitter groups.
+
+Optimized mode can remove empty grid layers or reduce a thin curved surface
+to one candidate per column. It reconstructs the original discrete birth
+height and keeps the original filter. Expressions that depend on sample
+identity or random values keep the original grid.
 
 Pure logic (formatting, highlighting, presets, compile wrapper) lives in
 `src/web/lib/` and is covered by `tests/web.test.ts` without a DOM.
@@ -122,16 +127,16 @@ push to `main` (and via workflow_dispatch). To enable it once:
 ## Diagnostics
 
 Every diagnostic carries a stable code (`W-*` warning / `I-*` info) and a
-line number; see `docs/pdraw-target-spec.md` §8 for the full catalog and
+line number. See `docs/pdraw-target-spec.md` for the compiler contract and
 semantics. Key behaviors:
 
-- Unsafe constructs degrade with a warning instead of failing (e.g.
-  `W-UNSUPPORTED-FAMILY`, `W-GRel`, `W-DESTROY`).
+- Unsupported constructs and approximations carry a diagnostic such as
+  `W-UNSUPPORTED-FAMILY`, `W-GRel` or `W-SAMPLE-STATE`.
 - Impossible-to-represent states are skipped with an explanatory comment
   (`W-COUNT0`, `W-REVERSE`, `W-NSTEP`, `W-GRIDHUGE`).
 - Unsupported legacy commands become diagnostic comments. Unknown formula
-  names warn and use a zero fallback. Existing `pdraw` and `execute` lines
-  pass through, including any errors already present in those lines.
+  names and unsupported function signatures warn and use a zero fallback.
+  Existing `pdraw` and `execute` lines pass through.
 
 ## Library use
 

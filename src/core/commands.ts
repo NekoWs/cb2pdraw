@@ -59,7 +59,7 @@ export interface SpawnCommon {
   expression?: string;
   /** Motion time-step when a speed expression runs (default 1.0). */
   speedStep?: number;
-  /** Particle group name; always dropped with W-GROUP (DEV-D8). */
+  /** Original particle group string, with the null sentinel removed. */
   group?: string;
   /** Original command body (without leading '/'), kept for skip/degrade comments. */
   text?: string;
@@ -107,6 +107,12 @@ export interface PassthroughUnit {
   text: string;
 }
 
+export interface GroupRemoveUnit {
+  kind: 'groupRemove';
+  group: string;
+  text: string;
+}
+
 export interface UnsupportedUnit {
   kind: 'unsupported';
   /** Original raw command text (without leading '/'). */
@@ -118,7 +124,7 @@ export interface UnsupportedUnit {
   hint?: string;
 }
 
-export type ParsedUnit = Unit | CommentUnit | PassthroughUnit | UnsupportedUnit;
+export type ParsedUnit = Unit | CommentUnit | PassthroughUnit | GroupRemoveUnit | UnsupportedUnit;
 
 // ---------------------------------------------------------------------------
 // Tokenizer
@@ -321,23 +327,10 @@ function stripSentinel(s: string): string | undefined {
   return s === NULL_SENTINEL ? undefined : s;
 }
 
-/** Read the optional trailing group argument. The "null" sentinel is dropped
- *  silently; a real group name triggers W-GROUP (spec §8, DEV-D8) and is kept
- *  on the unit for diagnostics only — codegen never emits runtime groups. */
-function readGroupOpt(cur: ArgCursor, ctx: Ctx): string | undefined | UnsupportedUnit {
-  if (cur.done()) return undefined;
-  const g = readString(cur, 'group', ctx);
-  if (typeof g !== 'string') return g;
-  const s = stripSentinel(g);
-  if (s !== undefined) {
-    ctx.diags.push({
-      line: ctx.line,
-      code: DIAG.GROUP,
-      severity: 'warning',
-      message: `group argument '${s}' has no /pdraw equivalent; ignored (DEV-D8)`,
-    });
-  }
-  return s;
+/** Keep the original group string for codegen to map to target names. */
+function readGroupOpt(cur: ArgCursor): string | undefined {
+  const token = cur.next();
+  return token && stripSentinel(token.text);
 }
 
 function parseCommand(raw: string, lineNo: number, diags: Diagnostic[]): ParsedUnit {
@@ -361,7 +354,7 @@ function parseCommand(raw: string, lineNo: number, diags: Diagnostic[]): ParsedU
   const familyRaw = fm[1]!;
   const family = familyRaw.replace(/-/g, '').toLowerCase();
   const rest = fm[2]!;
-  if (SUPPORTED_FAMILIES.has(family)) {
+  if (SUPPORTED_FAMILIES.has(family) || family === 'group') {
     try {
       return buildUnit(family, new ArgCursor(lexArgs(rest)), ctx, body, lineNo, diags);
     } catch (error) {
@@ -414,6 +407,9 @@ function buildUnit(
 ): ParsedUnit {
   let unit: ParsedUnit;
   switch (family) {
+    case 'group':
+      unit = parseGroupRemove(cur, ctx, body);
+      break;
     case 'normal':
       unit = parseNormal(cur, ctx);
       break;
@@ -433,6 +429,29 @@ function buildUnit(
   const tail = tailDiagnostics(cur, ctx, body);
   if (tail) diags.push(tail);
   return unit;
+}
+
+function parseGroupRemove(cur: ArgCursor, ctx: Ctx, body: string): GroupRemoveUnit | UnsupportedUnit {
+  const op = cur.next();
+  if (!op) return argErr(ctx, 'missing group operation');
+  const unsupported = (reason: string): UnsupportedUnit => ({
+    kind: 'unsupported', text: body, reason, code: DIAG.GROUPMUT, severity: 'warning',
+  });
+  if (op.quoted || op.text !== 'remove') {
+    return unsupported(`group operation '${op.text}' has no supported /pdraw mapping`);
+  }
+  const group = cur.next();
+  if (!group) return argErr(ctx, 'missing argument <group>');
+  const predicate = cur.next();
+  if (predicate && stripSentinel(predicate.text) !== undefined) {
+    return unsupported('group remove with a predicate has no supported /pdraw mapping');
+  }
+  if (!cur.done()) {
+    const pos = readPos3(cur, ctx);
+    if (!Array.isArray(pos)) return pos;
+    if (!cur.done()) return argErr(ctx, 'unexpected arguments after group remove position');
+  }
+  return { kind: 'groupRemove', group: group.text, text: body };
 }
 
 function parseNormal(cur: ArgCursor, ctx: Ctx): ParsedUnit {
@@ -470,8 +489,7 @@ function parseNormal(cur: ArgCursor, ctx: Ctx): ParsedUnit {
     if (typeof s !== 'number') return s;
     speedStep = s;
   }
-  const group = readGroupOpt(cur, ctx);
-  if (group !== undefined && typeof group !== 'string') return group;
+  const group = readGroupOpt(cur);
   return {
     kind: 'normal',
     family: 'normal',
@@ -547,8 +565,7 @@ function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
     if (typeof s !== 'number') return s;
     speedStep = s;
   }
-  const group = readGroupOpt(cur, ctx);
-  if (group !== undefined && typeof group !== 'string') return group;
+  const group = readGroupOpt(cur);
   return {
     kind: 'conditional',
     family: 'conditional',
@@ -566,26 +583,25 @@ function parseConditional(cur: ArgCursor, ctx: Ctx): ParsedUnit {
   };
 }
 
-/** Try to consume a greedy optional numeric block of exactly `n` unquoted
- *  tokens that all parse as finite numbers. */
-function tryReadVecN(cur: ArgCursor, n: number): number[] | null {
-  const save = cur.idx;
-  const parts: number[] = [];
-  for (let i = 0; i < n; i++) {
-    const tok = cur.peek();
-    if (!tok || tok.quoted) {
-      cur.idx = save;
-      return null;
-    }
-    const v = numberToken(tok);
-    if (!Number.isFinite(v)) {
-      cur.idx = save;
-      return null;
-    }
-    parts.push(v);
-    cur.idx++;
+type ParameterHeader = 'colorSpeed' | 'speed' | 'color' | 'none';
+
+const PARAMETER_HEADER_SIZE = { colorSpeed: 7, speed: 3, color: 4, none: 0 } as const;
+
+function selectParameterHeader(cur: ArgCursor, rgba: boolean): ParameterHeader {
+  const layouts: readonly ParameterHeader[] = rgba
+    ? ['speed', 'colorSpeed', 'color', 'none']
+    : ['colorSpeed', 'color', 'speed', 'none'];
+  let numericExpression: ParameterHeader | undefined;
+  for (const layout of layouts) {
+    const expressionIndex = cur.idx + PARAMETER_HEADER_SIZE[layout] + 2;
+    const expression = cur.toks[expressionIndex];
+    if (!expression || !cur.toks.slice(cur.idx, expressionIndex).every(
+      (token) => Number.isFinite(numberToken(token)),
+    )) continue;
+    if (!Number.isFinite(numberToken(expression))) return layout;
+    numericExpression ??= layout;
   }
-  return parts as number[] & { length: number };
+  return numericExpression ?? layouts[0]!;
 }
 
 function parseParameterFamily(familyRaw: string, cur: ArgCursor, ctx: Ctx): ParsedUnit {
@@ -601,14 +617,19 @@ function parseParameterFamily(familyRaw: string, cur: ArgCursor, ctx: Ctx): Pars
   const pos = readPos3(cur, ctx);
   if (!Array.isArray(pos)) return pos;
 
-  // Optional greedy [color4] then [speed3] ( Brigadier optional-argument
-  // order; quoted tokens never match numeric optionals ).
+  const header = selectParameterHeader(cur, rgba);
   let color: [number, number, number, number] | undefined;
-  const c4 = tryReadVecN(cur, 4);
-  if (c4) color = c4 as [number, number, number, number];
+  if (header === 'colorSpeed' || header === 'color') {
+    const parsed = readColor4(cur, ctx);
+    if (!Array.isArray(parsed)) return parsed;
+    color = parsed;
+  }
   let speed: [number, number, number] | undefined;
-  const s3 = tryReadVecN(cur, 3);
-  if (s3) speed = s3 as [number, number, number];
+  if (header === 'colorSpeed' || header === 'speed') {
+    const parsed = readVec3(cur, 'speed', ctx);
+    if (!Array.isArray(parsed)) return parsed;
+    speed = parsed;
+  }
 
   const begin = readNumber(cur, 'begin', ctx);
   if (typeof begin !== 'number') return begin;
@@ -647,8 +668,7 @@ function parseParameterFamily(familyRaw: string, cur: ArgCursor, ctx: Ctx): Pars
     if (typeof s !== 'number') return s;
     speedStep = s;
   }
-  const group = readGroupOpt(cur, ctx);
-  if (group !== undefined && typeof group !== 'string') return group;
+  const group = readGroupOpt(cur);
   return {
     kind: 'parameter',
     family: family as Family,

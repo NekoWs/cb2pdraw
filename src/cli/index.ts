@@ -26,7 +26,7 @@ Usage:
 
 Options:
   -o, --out <file>     write output to <file> (default: stdout)
-  --mode <mode>        'faithful' (default) or 'optimized' (state elimination + exact grid pruning)
+  --mode <mode>        'faithful' (default) or 'optimized' (exact grid and surface pruning)
   --seed <n>           deterministic seed for random() (default 20240613)
   --json               print TranspileResult JSON instead of mcfunction text
   -h, --help           show this help

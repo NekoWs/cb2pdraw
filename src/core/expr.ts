@@ -392,7 +392,16 @@ export function flattenValues(
   const notes: string[] = [];
   let flat: Expr[] = [];
   for (const v of values) {
-    const nv = normalizeTuples(v);
+    let nv: Expr;
+    try {
+      nv = normalizeTuples(v);
+    } catch (error) {
+      if (!(error instanceof ExprParseError)) throw error;
+      // The scalar translator diagnoses the offending value while retaining
+      // the other assignments in this statement.
+      flat.push(v);
+      continue;
+    }
     if (nv.k === 'tuple') flat.push(...nv.items);
     else flat.push(nv);
   }
@@ -446,45 +455,88 @@ const MATH_CALLS: Record<string, (...args: number[]) => number> = {
   atan2: Math.atan2,
   ceil: Math.ceil,
   cos: Math.cos,
-  cosh: Math.cosh,
   exp: Math.exp,
   floor: Math.floor,
   log: Math.log,
-  log10: Math.log10,
+  log10: (x) => Math.log(x) / Math.log(10),
+  ln: Math.log,
   max: Math.max,
   min: Math.min,
   pow: Math.pow,
   round: Math.round,
   sign: Math.sign,
+  signum: Math.sign,
   sin: Math.sin,
-  sinh: Math.sinh,
   sqrt: Math.sqrt,
   tan: Math.tan,
-  tanh: Math.tanh,
   trunc: Math.trunc,
+  toRadians: (x) => x * (Math.PI / 180),
+  toDegrees: (x) => x * (180 / Math.PI),
+  int: Math.trunc,
+  float: (x) => x,
+  bool: (x) => Number(x !== 0),
+  fract: (x) => x - Math.floor(x),
+  mod: (x, y) => x - y * Math.floor(x / y),
+  mix: (a, b, t) => a + (b - a) * t,
+  lerp: (a, b, t) => a + (b - a) * t,
+  ease_linear: (a, b, t) => a + (b - a) * t,
 };
 
-/** Evaluate to a constant, or null when anything is non-constant/unknown. */
+// Recipe formulas share these arities across the game and the Viewer.
+const CALL_ARITIES = new Map<string, readonly number[]>([
+  ...[
+    'abs', 'acos', 'asin', 'atan', 'ceil', 'cos', 'exp', 'floor', 'log', 'log10',
+    'round', 'sign', 'sin', 'sqrt', 'tan', 'trunc', 'ln', 'int', 'float', 'bool',
+    'fract', 'rand', 'signum', 'toRadians', 'toDegrees',
+  ].map((name) => [name, [1]] as const),
+  ...['atan2', 'max', 'min', 'pow', 'mod', 'step', 'norm', 'hash', 'vec2']
+    .map((name) => [name, [2]] as const),
+  ...['clamp', 'mix', 'lerp', 'smoothstep', 'ease_linear', 'ease_in_out',
+    'ease_out_back', 'vec', 'vec3', 'rgb']
+    .map((name) => [name, [3]] as const),
+  ['random', [0]],
+  ['vec4', [4]],
+  ['color', [3, 4]],
+  ['noise', [3, 4]],
+  ['fbm', [3, 4, 5]],
+  ['map_range', [5]],
+  ['remap', [5]],
+]);
+
+const LOGICAL_OPERATORS = new Set(['&', '&&', '|', '||']);
+const COMPARISON_OPERATORS = new Set(['==', '!=', '<', '>', '<=', '>=']);
+
+function finiteValue(value: number): number | null {
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Evaluate to a finite constant, or null when a required value is unavailable. */
 export function evalConst(e: Expr, env: ReadonlyMap<string, number>): number | null {
   switch (e.k) {
     case 'num':
-      return e.v;
+      return finiteValue(e.v);
     case 'id': {
       const v = env.get(e.name);
-      return v === undefined ? null : v;
+      if (v !== undefined) return finiteValue(v);
+      if (e.name === 'true') return 1;
+      if (e.name === 'false') return 0;
+      return null;
     }
     case 'un': {
       const a = evalConst(e.e, env);
       if (a === null) return null;
       const f = MATH_UN[e.op];
-      return f ? f(a) : null;
+      return f ? finiteValue(f(a)) : null;
     }
     case 'bin': {
       const a = evalConst(e.a, env);
+      if (a === null) return null;
+      if ((e.op === '&&' || e.op === '&') && a === 0) return 0;
+      if ((e.op === '||' || e.op === '|') && a !== 0) return 1;
       const b = evalConst(e.b, env);
-      if (a === null || b === null) return null;
+      if (b === null) return null;
       const f = MATH_BIN[e.op];
-      return f ? f(a, b) : null;
+      return f ? finiteValue(f(a, b)) : null;
     }
     case 'tern': {
       const c = evalConst(e.c, env);
@@ -492,7 +544,7 @@ export function evalConst(e: Expr, env: ReadonlyMap<string, number>): number | n
       return c !== 0 ? evalConst(e.a, env) : evalConst(e.b, env);
     }
     case 'call': {
-      if (e.name === 'random') return null; // never constant
+      if (!CALL_ARITIES.get(e.name)?.includes(e.args.length) || !Object.hasOwn(MATH_CALLS, e.name)) return null;
       const f = MATH_CALLS[e.name];
       if (!f) return null;
       const args: number[] = [];
@@ -501,7 +553,7 @@ export function evalConst(e: Expr, env: ReadonlyMap<string, number>): number | n
         if (v === null) return null;
         args.push(v);
       }
-      return f(...args);
+      return finiteValue(f(...args));
     }
     case 'tuple':
       return null;
@@ -659,9 +711,8 @@ export function hasNonsimplifiableCall(e: Expr): boolean {
 }
 
 /** True when multiplying a subtree by 0 is guaranteed to yield 0. Rejects
- *  division, exponentiation and any call inside the subtree: `0 * Infinity`
- *  and `0 * NaN` are NaN, and those values can only arise through /, ^ or a
- *  function call (plain +,-,* on finite literals stays finite). */
+ *  arithmetic that can overflow, division, remainder, exponentiation and
+ *  calls: `0 * Infinity` and `0 * NaN` produce NaN. */
 function isZeroSafe(e: Expr): boolean {
   switch (e.k) {
     case 'num':
@@ -670,8 +721,8 @@ function isZeroSafe(e: Expr): boolean {
     case 'un':
       return isZeroSafe(e.e);
     case 'bin':
-      if (e.op === '/' || e.op === '^') return false;
-      return isZeroSafe(e.a) && isZeroSafe(e.b);
+      return (LOGICAL_OPERATORS.has(e.op) || COMPARISON_OPERATORS.has(e.op))
+        && isZeroSafe(e.a) && isZeroSafe(e.b);
     case 'tern':
       return isZeroSafe(e.c) && isZeroSafe(e.a) && isZeroSafe(e.b);
     case 'call':
@@ -760,34 +811,41 @@ export interface TranslateCtx {
   random(): string;
 }
 
-/**
- * pdraw functions passed through with identical semantics. This matches the
- * MC command-layer call set (`commandMathCalls`, ParticleViewer
- * src/command/formula.ts L145-150) plus the compose-authoring calls `mix`
- * and `rgb`. `random` is NOT here: translateExpr routes it through
- * TranslateCtx.random() (deterministic seeded rand(idiom), spec §9) instead
- * of passing Math.random through. Viewer-only preview helpers (cosh/
- * sinh/tanh/trunc/log10/length/lerp/dot/cross/rotateX/Y/Z/normalize/
- * projectToPath/…) are deliberately absent — the command validator rejects
- * them outside compose lengths; unknown calls use the same diagnosed zero
- * fallback as unknown variables.
- */
-export const PASSTHROUGH_CALLS = new Set([
-  'abs', 'acos', 'asin', 'atan', 'atan2', 'ceil', 'cos', 'exp', 'floor',
-  'log', 'max', 'min', 'pow', 'round', 'sign', 'sin', 'sqrt', 'tan', 'ln',
-  'int', 'float', 'bool', 'clamp', 'mix', 'fract', 'mod', 'step', 'smoothstep',
-  'norm', 'map_range', 'remap', 'ease_linear', 'ease_in_out', 'ease_out_back',
-  'hash', 'rand', 'vec', 'vec2', 'vec3', 'vec4', 'rgb', 'color', 'noise',
-  'fbm',
+const CALL_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['mix', 'ease_linear'],
+  ['lerp', 'ease_linear'],
+  ['trunc', 'int'],
+  ['rgb', 'vec3'],
+  ['signum', 'sign'],
 ]);
 
-export function translateExpr(e: Expr, ctx: TranslateCtx): string {
+/** Functions whose names can be emitted directly after arity validation. */
+export const PASSTHROUGH_CALLS = new Set([...CALL_ARITIES.keys()].filter(
+  (name) => !['random', 'log10', 'toRadians', 'toDegrees'].includes(name) && !CALL_ALIASES.has(name),
+));
+
+function booleanResult(source: string, asPredicate: boolean): string {
+  return asPredicate ? source : `(${source} ? 1 : 0)`;
+}
+
+function invalidScalarTuple(ctx: TranslateCtx): string {
+  ctx.unknownId('tuple in scalar expression');
+  return '0';
+}
+
+export function translateExpr(e: Expr, ctx: TranslateCtx, asPredicate = false): string {
   switch (e.k) {
     case 'num':
-      return e.text; // preserve source literal (spec §9)
+      if (Number.isFinite(e.v)) return fmt(e.v);
+      ctx.unknownId('non-finite number');
+      return '0';
     case 'id': {
       const bound = ctx.bind(e.name);
+      if (!asPredicate && (e.name === 'true' || e.name === 'false') && (bound === undefined || bound === e.name)) {
+        return e.name === 'true' ? '1' : '0';
+      }
       if (bound !== undefined) return bound;
+      if (e.name === 'true' || e.name === 'false') return e.name;
       // v1.3 narrowing (spec §6.1/§8): an unbound read degrades to the
       // compile-time constant `0` — never emitted verbatim, because a bare
       // unknown identifier hard-fails the target validator. Built-in/legacy
@@ -796,32 +854,42 @@ export function translateExpr(e: Expr, ctx: TranslateCtx): string {
       return '0';
     }
     case 'un': {
+      if (e.e.k === 'tuple') return invalidScalarTuple(ctx);
+      if (e.op === '!') return booleanResult(`!(${translateExpr(e.e, ctx, true)})`, asPredicate);
       const inner = translateExpr(e.e, ctx);
-      if (e.op === '!') return `!(${inner})`;
       if (e.op === '-') return `(-${inner})`;
       return `(+${inner})`;
     }
     case 'bin': {
-      const a = translateExpr(e.a, ctx);
-      const b = translateExpr(e.b, ctx);
+      if (e.a.k === 'tuple' || e.b.k === 'tuple') return invalidScalarTuple(ctx);
+      const logical = LOGICAL_OPERATORS.has(e.op);
+      const a = translateExpr(e.a, ctx, logical);
+      const b = translateExpr(e.b, ctx, logical);
       if (e.op === '^') return `pow(${a}, ${b})`;
       const op = e.op === '&' ? '&&' : e.op === '|' ? '||' : e.op;
-      return `(${a} ${op} ${b})`;
+      const source = `(${a} ${op} ${b})`;
+      return logical || COMPARISON_OPERATORS.has(op) ? booleanResult(source, asPredicate) : source;
     }
     case 'tern':
-      return `(${translateExpr(e.c, ctx)} ? ${translateExpr(e.a, ctx)} : ${translateExpr(e.b, ctx)})`;
+      if (e.c.k === 'tuple' || e.a.k === 'tuple' || e.b.k === 'tuple') return invalidScalarTuple(ctx);
+      return `(${translateExpr(e.c, ctx, true)} ? ${translateExpr(e.a, ctx, asPredicate)} : ${translateExpr(e.b, ctx, asPredicate)})`;
     case 'call': {
-      const args = e.args.map((a) => translateExpr(a, ctx));
-      if (e.name === 'random') return ctx.random();
-      if (!PASSTHROUGH_CALLS.has(e.name)) {
+      if (!CALL_ARITIES.get(e.name)?.includes(e.args.length)) {
         ctx.unknownId(e.name + '()');
         return '0';
       }
-      return `${e.name}(${args.join(', ')})`;
+      if (e.name === 'random') return ctx.random();
+      if (e.args.some((arg) => arg.k === 'tuple')) return invalidScalarTuple(ctx);
+      const args = e.args.map((a) => translateExpr(a, ctx));
+      if (e.name === 'log10') return `(log(${args[0]}) / log(10))`;
+      if (e.name === 'toRadians') return `(${args[0]} * DEG2RAD)`;
+      if (e.name === 'toDegrees') return `(${args[0]} * RAD2DEG)`;
+      if (e.name === 'color' && args.length === 3) args.push('1');
+      const source = `${CALL_ALIASES.get(e.name) ?? e.name}(${args.join(', ')})`;
+      return e.name === 'bool' ? booleanResult(source, asPredicate) : source;
     }
     case 'tuple':
-      // Top-level tuples are flattened by callers; reaching here is a bug.
-      throw new ExprParseError('tuple expression reached translator');
+      return invalidScalarTuple(ctx);
   }
 }
 

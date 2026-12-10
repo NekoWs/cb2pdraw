@@ -15,8 +15,7 @@ export interface Diagnostic {
 }
 
 export interface TranspileOptions {
-  /** Default 'faithful'. 'optimized' enables dead-state elimination and
-   * pruning of conditional grid layers that cannot pass the predicate. */
+  /** Default 'faithful'. 'optimized' enables exact grid-layer and surface pruning. */
   mode?: 'faithful' | 'optimized';
   /** Seed for deterministic random() translation. Default 20240613. */
   seed?: number;
@@ -29,7 +28,7 @@ export interface TranspileResult {
   diagnostics: Diagnostic[];
   /** Number of parsed input lines that produced a unit (command/comment/passthrough). */
   unitCount: number;
-  /** Number of executable /pdraw units emitted (multi-line emitters count as one). */
+  /** Number of executable output commands. */
   commandCount: number;
 }
 
@@ -48,7 +47,7 @@ export const DIAG = {
   GREl: 'W-GRel',
   GATED: 'W-GATED',
   AGE0: 'W-AGE0',
-  AGEINF: 'W-AGEINF',
+  AGEINF: 'W-AGEINF', // Retired. Unlimited lifetime is native.
   TEXTURE: 'W-TEXTURE',
   PID: 'W-PID',
   GROUP: 'W-GROUP',
@@ -59,7 +58,7 @@ export const DIAG = {
   EXPR_PARSE: 'W-EXPR-PARSE',
   REC_FIELD: 'W-REC-FIELD',
   RO_T: 'W-RO-T',
-  DESTROY: 'W-DESTROY',
+  DESTROY: 'W-DESTROY', // Retired. Motion can remove particles with kill.
   NOPOS: 'W-NOPOS',
   RGBA_IGNORED: 'W-RGBA-IGNORED',
   RANDOM: 'W-RANDOM',
@@ -68,9 +67,8 @@ export const DIAG = {
   OPTIMIZED_MODE: 'I-MODE-OPTIMIZED',
   /** Reserved for retired/deprecated MOD subcommand handling (spec §11 note); currently unused. */
   RETIRE: 'I-RETIRE',
-  /** Flat speedExpression user-local variable assigned from particle-stage
-   *  fields (x/y/z, dx/dy/dz, dis/s1/s2, age/life/progress): emitter `update { }`
-   *  evaluates once per tick, not per particle, so the value is approximated
-   *  to constant 0 (spec §7.3 / pd command-v2-design §4.3 stage rules). */
-  PARTICLE_STATE: 'W-PARTICLE-STATE',
+  PARTICLE_STATE: 'W-PARTICLE-STATE', // Retired. Motion uses per-particle state.
+  LIFECLAMP: 'W-LIFECLAMP',
+  SAMPLE_STATE: 'W-SAMPLE-STATE',
+  BURST_BATCHED: 'I-BURST-BATCHED',
 } as const;

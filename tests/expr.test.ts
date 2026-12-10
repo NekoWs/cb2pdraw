@@ -39,7 +39,7 @@ function firstExpr(src: string): Expr {
 }
 
 /** Translate a single expression with a permissive default context. */
-function tr(src: string, ctx?: Partial<TranslateCtx>): { out: string; unknownSeen: string[] } {
+function tr(src: string, ctx?: Partial<TranslateCtx>, asPredicate = false): { out: string; unknownSeen: string[] } {
   const unknownSeen: string[] = [];
   const full: TranslateCtx = {
     bind: (name) => `BIND(${name})`,
@@ -49,7 +49,7 @@ function tr(src: string, ctx?: Partial<TranslateCtx>): { out: string; unknownSee
     random: () => 'RANDOM_TOKEN',
     ...ctx,
   };
-  return { out: translateExpr(firstExpr(src), full), unknownSeen };
+  return { out: translateExpr(firstExpr(src), full, asPredicate), unknownSeen };
 }
 
 /** Apply simplifyExpr to a single expression, then render it back to a string
@@ -274,6 +274,20 @@ describe('evalConst', () => {
   it('returns null for random() (not constant)', () => {
     expect(evalConst(firstExpr('random()'), new Map())).toBeNull();
   });
+
+  it('folds finite expressions with valid arity and short-circuits logical operators', () => {
+    const evaluate = (src: string) => evalConst(firstExpr(src), new Map());
+    expect(evaluate('sin(1, 2)')).toBeNull();
+    expect(evaluate('min()')).toBeNull();
+    expect(evaluate('constructor(1)')).toBeNull();
+    expect(evaluate('1 / 0')).toBeNull();
+    expect(evaluate('sqrt(-1)')).toBeNull();
+    expect(evaluate('1e308 * 1e308')).toBeNull();
+    expect(evaluate('0 && sqrt(-1)')).toBe(0);
+    expect(evaluate('2 || random()')).toBe(1);
+    expect(evaluate('-5 % 3')).toBe(-2);
+    expect(evaluate('mod(-5, 3)')).toBe(1);
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -339,11 +353,10 @@ describe('field catalogs (spec §6.2)', () => {
 
 describe('translateExpr', () => {
   it('emits decimal-normalized numeric literals', () => {
-    // translateExpr returns e.text, which the lexer already normalized to
-    // String(Number(...)) — source forms like 0.50 / 1e3 / 0x1F collapse.
     expect(tr('0.50').out).toBe('0.5');
     expect(tr('1e3').out).toBe('1000');
     expect(tr('0x1F').out).toBe('31');
+    expect(() => parseExpression('1e309')).toThrow(/out of range/);
   });
 
   it('maps bound ids to the binding and reports unknown ids', () => {
@@ -355,19 +368,21 @@ describe('translateExpr', () => {
   });
 
   it('maps unary operators to parenthesized pdraw forms', () => {
-    expect(tr('!x').out).toBe('!(BIND(x))');
+    expect(tr('!x').out).toBe('(!(BIND(x)) ? 1 : 0)');
+    expect(tr('!x', undefined, true).out).toBe('!(BIND(x))');
     expect(tr('-x').out).toBe('(-BIND(x))');
     expect(tr('+x').out).toBe('(+BIND(x))');
   });
 
   it('maps ^ to pow and logical || / && parenthesize as binary ops', () => {
     expect(tr('2 ^ 3').out).toBe('pow(2, 3)');
-    expect(tr('1 || 2').out).toBe('(1 || 2)');
-    expect(tr('1 && 2').out).toBe('(1 && 2)');
+    expect(tr('1 || 2').out).toBe('((1 || 2) ? 1 : 0)');
+    expect(tr('1 && 2').out).toBe('((1 && 2) ? 1 : 0)');
     // v1.3.5: single & / | ARE lexer operators (cb-syntax predicates like
     // `(r<8)&(y<0.05)` use them); translate to the canonical && / || forms.
-    expect(tr('1 | 2').out).toBe('(1 || 2)');
-    expect(tr('1 & 2').out).toBe('(1 && 2)');
+    expect(tr('1 | 2', undefined, true).out).toBe('(1 || 2)');
+    expect(tr('1 & 2', undefined, true).out).toBe('(1 && 2)');
+    expect(tr('(x > 1) + 2').out).toBe('(((BIND(x) > 1) ? 1 : 0) + 2)');
   });
 
   it('respects precedence when parenthesizing', () => {
@@ -393,6 +408,34 @@ describe('translateExpr', () => {
     const { out, unknownSeen } = tr('weird(1, 2)');
     expect(out).toBe('0');
     expect(unknownSeen).toEqual(['weird()']);
+  });
+
+  it('diagnoses invalid arity before translating unused arguments', () => {
+    expect(tr('sin(1, random())')).toEqual({ out: '0', unknownSeen: ['sin()'] });
+    expect(tr('random(bad)', { bind: () => undefined })).toEqual({ out: '0', unknownSeen: ['random()'] });
+    expect(tr('rand()')).toEqual({ out: '0', unknownSeen: ['rand()'] });
+    expect(tr('min(1, 2, 3)')).toEqual({ out: '0', unknownSeen: ['min()'] });
+  });
+
+  it('lowers scalar legacy math aliases to shared target functions', () => {
+    expect(tr('log10(t)').out).toBe('(log(BIND(t)) / log(10))');
+    expect(tr('trunc(t)').out).toBe('int(BIND(t))');
+    expect(tr('signum(t)').out).toBe('sign(BIND(t))');
+    expect(tr('toDegrees(t)').out).toBe('(BIND(t) * RAD2DEG)');
+    expect(tr('toRadians(t)').out).toBe('(BIND(t) * DEG2RAD)');
+    expect(tr('mix(2, 3, 4)').out).toBe('ease_linear(2, 3, 4)');
+    expect(tr('rgb(1, 0, 0)').out).toBe('vec3(1, 0, 0)');
+    expect(tr('color(1, 0, 0)').out).toBe('color(1, 0, 0, 1)');
+  });
+
+  it('reports incompatible tuples in scalar positions', () => {
+    const invalid = { out: '0', unknownSeen: ['tuple in scalar expression'] };
+    expect(tr('t ? (1, 2) : (3, 4)')).toEqual(invalid);
+    expect(tr('cos((1, 2))')).toEqual(invalid);
+    expect(tr('(1, 2) > 3')).toEqual(invalid);
+    const stmt = parseExpression('x,y=cos((1,2)),3')[0]!;
+    if (stmt.k !== 'assign') throw new Error('expected assignment');
+    expect(flattenValues(stmt.values, stmt.targets.length).values).toEqual(stmt.values);
   });
 });
 
@@ -452,6 +495,8 @@ describe('simplifyExpr', () => {
     // Calls can be non-finite per isZeroSafe; 0*e is not guaranteed -> keep.
     expect(sim('0 * random()')).toBe('(0 * rand(SEED))');
     expect(sim('0 * (x^3)')).toBe('(0 * pow(x, 3))');
+    expect(sim('0 * (x % 0)')).toBe('(0 * (x % 0))');
+    expect(sim('0 * (x * 1e308)')).toBe('(0 * (x * 1e+308))');
   });
 
   it('simplifies bottom-up (inner identity folds before the outer ^2)', () => {

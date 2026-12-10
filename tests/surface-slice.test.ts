@@ -6,23 +6,20 @@ const source = (height: string, eps: number, velocity = 'vy=0.1') =>
 const compile = (input: string) => transpileDetailed(input, { mode: 'optimized' }).output.replace(/ \\\n +/g, ' ');
 
 describe('verified flat surface slices', () => {
-  it('keeps all height coefficients and clips columns outside the original range', () => {
+  it('uses the nearest original grid layer and keeps the original birth predicate', () => {
     const out = compile(source('2*x*x+z', 0.4));
     expect(out).toContain('sample grid from -2 0 -2 to 2 0 2 step 1');
-    expect(out).toContain('let { y0 = (((2 * pos.x) * pos.x) + pos.z) }');
-    expect(out).toContain('(y0 >= -4) && (y0 <= 4)');
-    expect(out).toContain('spawn { pos.y = y0 }');
+    expect(out).toContain('spawn { pos.y = (-4 + clamp(floor(((((2 * pos.x) * pos.x) + pos.z) - (-4)) / 1 + 0.5), 0, 8) * 1) }');
+    expect(out).toContain('filter "(abs((pos.y - (((2 * pos.x) * pos.x) + pos.z))) < 0.4)"');
   });
 
-  it('keeps the original grid when a column has a hole or two hits', () => {
-    for (const eps of [0.3, 0.55]) {
-      expect(compile(source('x+0.5', eps))).not.toContain('spawn { pos.y = y0 }');
-    }
+  it('reduces grids with holes but preserves grids that can hit two layers', () => {
+    expect(compile(source('x+0.5', 0.3))).toContain('sample grid from -2 0 -2 to 2 0 2');
+    expect(compile(source('x+0.5', 0.55))).toContain('sample grid from -2 -4 -2 to 2 4 2');
   });
 
-  it('retains seed identity and emitter update scope', () => {
-    for (const velocity of ['vy=random()', 'vx=vx+0.1']) {
-      expect(compile(source('2*x*x+z', 0.4, velocity))).not.toContain('spawn { pos.y = y0 }');
-    }
+  it('retains seed identity and allows motion that reads the recreated birth point', () => {
+    expect(compile(source('2*x*x+z', 0.4, 'vy=random()'))).toContain('sample grid from -2 -4 -2 to 2 4 2');
+    expect(compile(source('2*x*x+z', 0.4, 'vx=vx+0.1'))).toContain('sample grid from -2 0 -2 to 2 0 2');
   });
 });

@@ -237,7 +237,7 @@ describe('normal family parsing', () => {
 
   it('reports leftover tokens as W-ARGTAIL', () => {
     // complete the expression + speedStep slots, then leave two extras:
-    // 'extra1' lands on the group slot (W-GROUP), 'extra2' is the tail.
+    // 'extra1' lands on the group slot, 'extra2' is the tail.
     const { unit, diags } = parse(`/${NORMAL16} "null" 0.5 extra1 extra2`);
     expect(codes(diags)).toContain(DIAG.ARGTAIL);
     const tail = diags.find((d) => d.code === DIAG.ARGTAIL);
@@ -245,16 +245,10 @@ describe('normal family parsing', () => {
     expect(unit?.kind).toBe('normal'); // trailing args are ignored, not fatal
   });
 
-  it('reads a real group with W-GROUP and drops the "null" sentinel silently', () => {
+  it('preserves a real group and drops the "null" sentinel silently', () => {
     const withGroup = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1" 0.5 "ring1"');
-    expect(codes(withGroup.diags)).toContain(DIAG.GROUP);
-    const g = withGroup.diags.find((d) => d.code === DIAG.GROUP);
-    expect(g?.message).toContain('ring1');
-    if (withGroup.unit?.kind === 'normal') {
-      // the name is kept on the unit for diagnostics only; codegen never
-      // emits runtime groups (DEV-D8), and the warning documents that.
-      expect(withGroup.unit.group).toBe('ring1');
-    }
+    expect(withGroup.diags).toEqual([]);
+    expect(withGroup.unit).toMatchObject({ kind: 'normal', group: 'ring1' });
 
     const sentinel = parse('/particleex normal flame 0 0 0 1 1 1 1 0 0 0 0.1 0.1 0.1 5 10 "vy=1" 0.5 "null"');
     expect(codes(sentinel.diags)).not.toContain(DIAG.GROUP);
@@ -382,9 +376,7 @@ describe('parameter family parsing', () => {
     }
   });
 
-  it('TRAP: a 4-number block after pos3 is greedily consumed as color4', () => {
-    // "1 2 3 4" looks like speed/color ambiguity; color4 wins, so begin/end
-    // stay aligned and the unit parses cleanly.
+  it('preserves a color-only compatibility header', () => {
     const { unit, diags } = parse('/particlex parameter flame 0 0 0 1 2 3 4 0 6.28 "x=0" 0.5');
     expect(diags).toEqual([]);
     if (unit?.kind === 'parameter') {
@@ -398,15 +390,54 @@ describe('parameter family parsing', () => {
     }
   });
 
-  it('TRAP: speed-only parameter lines without color4 shift begin/end and degrade', () => {
-    // Greedy color4 eats "0.5 0.1 0.1 10", speed3 then fails on the quoted
-    // token and backtracks, so begin=20 and end receives the quoted "x=1",
-    // which is not a number → W-ARGPARSE "argument <end> 'x=1' is not a number".
-    const { unit, diags } = parse('/particlex parameter flame 0 0 0 0.5 0.1 0.1 10 20 "x=1" 0.5');
-    expect(codes(diags)).toContain(DIAG.ARGPARSE);
-    const argparse = diags.find((d) => d.code === DIAG.ARGPARSE);
-    expect(argparse?.message).toContain('<end>');
-    expect(argparse?.message).toContain('x=1');
+  it.each(['rgba-parameter', 'parameter'])('parses a speed-only %s header', (family) => {
+    const { unit, diags } = parse(`/particlex ${family} flame 0 0 0 0.5 0.1 0.1 10 20 "x=1" 0.5`);
+    expect(diags).toEqual([]);
+    expect(unit).toMatchObject({
+      kind: 'parameter', color: undefined, speed: [0.5, 0.1, 0.1],
+      begin: 10, end: 20, paramExpr: 'x=1', step: 0.5,
+    });
+  });
+
+  it('preserves native RGBA tick parameter headers and bare numeric expressions', () => {
+    const { unit, diags } = parse('/particlex rgba-tick-parameter flame ~ ~ ~ 0.5 0.1 0.1 10 20 1 0.5 3 24');
+    expect(diags).toEqual([]);
+    expect(unit).toMatchObject({
+      kind: 'parameter', color: undefined, speed: [0.5, 0.1, 0.1],
+      begin: 10, end: 20, paramExpr: '1', step: 0.5, tick: true, cpt: 3, age: 24,
+    });
+  });
+
+  it('parses a headerless parameter with begin, end and expression intact', () => {
+    const { unit, diags } = parse('/particleex parameter flame ~ ~ ~ 10 20 x=t 0.5 24');
+    expect(diags).toEqual([]);
+    expect(unit).toMatchObject({
+      kind: 'parameter', color: undefined, speed: undefined,
+      begin: 10, end: 20, paramExpr: 'x=t', step: 0.5, age: 24,
+    });
+  });
+});
+
+describe('group remove parsing', () => {
+  it.each([
+    '/particlex group remove "first name|second"',
+    "/particleex group remove 'first name|second' null",
+    '/particlex group remove "first name|second" "null" ^ ^1 ^',
+  ])('accepts unfiltered removals and preserves the original group in %s', (source) => {
+    const { unit, diags } = parse(source);
+    expect(diags).toEqual([]);
+    expect(unit).toEqual({ kind: 'groupRemove', group: 'first name|second', text: source.slice(1) });
+  });
+
+  it.each([
+    ['/particlex group remove ring', ' "age>10"', DIAG.GROUPMUT],
+    ['/particleex group', ' change 0 ring "vy=1"', DIAG.GROUPMUT],
+    ['/particlex group remove', '', DIAG.ARGPARSE],
+    ['/particlex group remove ring', ' null ^ ~ ^', DIAG.ARGPARSE],
+    ['/particlex group remove ring', ' null ~ ~ ~ extra', DIAG.ARGPARSE],
+  ])('diagnoses unsupported or malformed operations following %s%s', (prefix, tail, code) => {
+    const { unit, diags } = parse(prefix + tail);
     expect(unit?.kind).toBe('unsupported');
+    expect(codes(diags)).toEqual([code]);
   });
 });
