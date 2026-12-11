@@ -16,13 +16,15 @@ import {
   flattenValues,
   hasRandom,
   lexExpression,
+  lowerFormula,
   normalizeTuples,
+  optimizeNorms,
   parseExpression,
+  printFormula,
   scanWriteReadOrder,
   simplifyExpr,
-  translateExpr,
   type Expr,
-  type TranslateCtx,
+  type FormulaCtx,
 } from '../src/core/index.js';
 
 // ---------------------------------------------------------------------------
@@ -39,29 +41,29 @@ function firstExpr(src: string): Expr {
 }
 
 /** Translate a single expression with a permissive default context. */
-function tr(src: string, ctx?: Partial<TranslateCtx>, asPredicate = false): { out: string; unknownSeen: string[] } {
+function tr(src: string, ctx?: Partial<FormulaCtx>, asPredicate = false): { out: string; unknownSeen: string[] } {
   const unknownSeen: string[] = [];
-  const full: TranslateCtx = {
-    bind: (name) => `BIND(${name})`,
+  const full: FormulaCtx = {
+    bind: (name) => ({ k: 'id', name: `binding.${name}` }),
     unknownId: (name) => {
       unknownSeen.push(name);
     },
-    random: () => 'RANDOM_TOKEN',
+    random: () => ({ k: 'id', name: 'RANDOM_TOKEN' }),
     ...ctx,
   };
-  return { out: translateExpr(firstExpr(src), full, asPredicate), unknownSeen };
+  return { out: printFormula(lowerFormula(firstExpr(src), full, asPredicate)), unknownSeen };
 }
 
 /** Apply simplifyExpr to a single expression, then render it back to a string
  *  (identifier passthrough + fixed random token) so tests can assert on the
  *  simplified tree structurally. */
 function sim(src: string): string {
-  const ctx: TranslateCtx = {
-    bind: (name) => name,
+  const ctx: FormulaCtx = {
+    bind: (name) => ({ k: 'id', name }),
     unknownId: () => {},
-    random: () => 'rand(SEED)',
+    random: () => ({ k: 'call', name: 'rand', args: [{ k: 'id', name: 'SEED' }] }),
   };
-  return translateExpr(simplifyExpr(firstExpr(src)), ctx);
+  return printFormula(lowerFormula(simplifyExpr(firstExpr(src)), ctx));
 }
 
 const num = (text: string, v: number): Expr => ({ k: 'num', text, v });
@@ -348,10 +350,10 @@ describe('field catalogs (spec §6.2)', () => {
 });
 
 // ---------------------------------------------------------------------------
-// translateExpr (spec §6.3 / §9)
+// lowerFormula / printFormula (spec §6.3 / §9)
 // ---------------------------------------------------------------------------
 
-describe('translateExpr', () => {
+describe('lowerFormula / printFormula', () => {
   it('emits decimal-normalized numeric literals', () => {
     expect(tr('0.50').out).toBe('0.5');
     expect(tr('1e3').out).toBe('1000');
@@ -360,38 +362,38 @@ describe('translateExpr', () => {
   });
 
   it('maps bound ids to the binding and reports unknown ids', () => {
-    expect(tr('t').out).toBe('BIND(t)');
+    expect(tr('t').out).toBe('binding.t');
     // an unbound id falls back to the compile-time constant 0 and is reported
     const { out, unknownSeen } = tr('q7', { bind: () => undefined });
     expect(out).toBe('0'); // v1.3 §8: no verbatim fallback (validator would hard-fail)
     expect(unknownSeen).toEqual(['q7']);
   });
 
-  it('maps unary operators to parenthesized pdraw forms', () => {
-    expect(tr('!x').out).toBe('(!(BIND(x)) ? 1 : 0)');
-    expect(tr('!x', undefined, true).out).toBe('!(BIND(x))');
-    expect(tr('-x').out).toBe('(-BIND(x))');
-    expect(tr('+x').out).toBe('(+BIND(x))');
+  it('preserves unary operators and lowers unary plus', () => {
+    expect(tr('!x').out).toBe('!binding.x ? 1 : 0');
+    expect(tr('!x', undefined, true).out).toBe('!binding.x');
+    expect(tr('-x').out).toBe('-binding.x');
+    expect(tr('+x').out).toBe('binding.x');
   });
 
-  it('maps ^ to pow and logical || / && parenthesize as binary ops', () => {
-    expect(tr('2 ^ 3').out).toBe('pow(2, 3)');
-    expect(tr('1 || 2').out).toBe('((1 || 2) ? 1 : 0)');
-    expect(tr('1 && 2').out).toBe('((1 && 2) ? 1 : 0)');
+  it('emits ^ and converts logical values to numbers', () => {
+    expect(tr('2 ^ 3').out).toBe('2 ^ 3');
+    expect(tr('1 || 2').out).toBe('1 || 2 ? 1 : 0');
+    expect(tr('1 && 2').out).toBe('1 && 2 ? 1 : 0');
     // v1.3.5: single & / | ARE lexer operators (cb-syntax predicates like
     // `(r<8)&(y<0.05)` use them); translate to the canonical && / || forms.
-    expect(tr('1 | 2', undefined, true).out).toBe('(1 || 2)');
-    expect(tr('1 & 2', undefined, true).out).toBe('(1 && 2)');
-    expect(tr('(x > 1) + 2').out).toBe('(((BIND(x) > 1) ? 1 : 0) + 2)');
+    expect(tr('1 | 2', undefined, true).out).toBe('1 || 2');
+    expect(tr('1 & 2', undefined, true).out).toBe('1 && 2');
+    expect(tr('(x > 1) + 2').out).toBe('(binding.x > 1 ? 1 : 0) + 2');
   });
 
   it('respects precedence when parenthesizing', () => {
-    expect(tr('1 + 2 * 3').out).toBe('(1 + (2 * 3))');
-    expect(tr('(1 + 2) * 3').out).toBe('((1 + 2) * 3)');
+    expect(tr('1 + 2 * 3').out).toBe('1 + 2 * 3');
+    expect(tr('(1 + 2) * 3').out).toBe('(1 + 2) * 3');
   });
 
-  it('translates the ternary to (c ? a : b)', () => {
-    expect(tr('t > 0 ? 1 : 2').out).toBe('((BIND(t) > 0) ? 1 : 2)');
+  it('prints a ternary without redundant parentheses', () => {
+    expect(tr('t > 0 ? 1 : 2').out).toBe('binding.t > 0 ? 1 : 2');
   });
 
   it('routes random() through the ctx.random hook', () => {
@@ -400,7 +402,7 @@ describe('translateExpr', () => {
 
   it('passes known math calls through without diagnostics', () => {
     const { out, unknownSeen } = tr('sin(t) + sqrt(2)');
-    expect(out).toBe('(sin(BIND(t)) + sqrt(2))');
+    expect(out).toBe('sin(binding.t) + sqrt(2)');
     expect(unknownSeen).toEqual([]);
   });
 
@@ -418,14 +420,22 @@ describe('translateExpr', () => {
   });
 
   it('lowers scalar legacy math aliases to shared target functions', () => {
-    expect(tr('log10(t)').out).toBe('(log(BIND(t)) / log(10))');
-    expect(tr('trunc(t)').out).toBe('int(BIND(t))');
-    expect(tr('signum(t)').out).toBe('sign(BIND(t))');
-    expect(tr('toDegrees(t)').out).toBe('(BIND(t) * RAD2DEG)');
-    expect(tr('toRadians(t)').out).toBe('(BIND(t) * DEG2RAD)');
+    expect(tr('log10(t)').out).toBe('log(binding.t) / log(10)');
+    expect(tr('trunc(t)').out).toBe('int(binding.t)');
+    expect(tr('signum(t)').out).toBe('sign(binding.t)');
+    expect(tr('toDegrees(t)').out).toBe('binding.t * RAD2DEG');
+    expect(tr('toRadians(t)').out).toBe('binding.t * DEG2RAD');
     expect(tr('mix(2, 3, 4)').out).toBe('ease_linear(2, 3, 4)');
     expect(tr('rgb(1, 0, 0)').out).toBe('vec3(1, 0, 0)');
     expect(tr('color(1, 0, 0)').out).toBe('color(1, 0, 0, 1)');
+  });
+
+  it('passes geometry and color calls at supported arities', () => {
+    for (const source of ['hypot(1, 2)', 'hypot(1, 2, 3)', 'polar(2, 3)', 'polar(2, 3, 4)',
+      'spherical(2, 3, 4)', 'distance(vec2(1, 2), vec2(3, 4))', 'hsv(1, 0, 1)']) {
+      expect(tr(source)).toEqual({ out: source, unknownSeen: [] });
+    }
+    expect(tr('hypot(1)')).toEqual({ out: '0', unknownSeen: ['hypot()'] });
   });
 
   it('reports incompatible tuples in scalar positions', () => {
@@ -436,6 +446,51 @@ describe('translateExpr', () => {
     const stmt = parseExpression('x,y=cos((1,2)),3')[0]!;
     if (stmt.k !== 'assign') throw new Error('expected assignment');
     expect(flattenValues(stmt.values, stmt.targets.length).values).toEqual(stmt.values);
+  });
+});
+
+describe('printFormula grouping', () => {
+  it.each([
+    ['1 - (2 - 3)', '1 - (2 - 3)'],
+    ['1 / (2 * 3)', '1 / (2 * 3)'],
+    ['1 + (2 + 3)', '1 + (2 + 3)'],
+    ['(1 ^ 2) ^ 3', '(1 ^ 2) ^ 3'],
+    ['1 ^ (2 ^ 3)', '1 ^ 2 ^ 3'],
+    ['-2^3', '-(2 ^ 3)'],
+    ['(-2)^3', '(-2) ^ 3'],
+    ['2^-3', '2 ^ -3'],
+    ['2^-3^4', '2 ^ -(3 ^ 4)'],
+    ['-(-2)', '-(-2)'],
+    ['(true ? true : false) ? 2 : 3', '(true ? true : false) ? 2 : 3'],
+    ['true ? (false ? 1 : 2) : (false ? 3 : 4)', 'true ? false ? 1 : 2 : false ? 3 : 4'],
+  ])('prints %s as %s', (source, expected) => {
+    expect(printFormula(firstExpr(source))).toBe(expected);
+  });
+});
+
+describe('optimizeNorms', () => {
+  it('matches squared scalar bases in two- and three-axis sums, bottom-up', () => {
+    expect(printFormula(optimizeNorms(firstExpr('sqrt(x*x + y^2)')))).toBe('hypot(x, y)');
+    expect(printFormula(optimizeNorms(firstExpr('sqrt(x*x + pow(y, 2) + sqrt(u*u + v*v)^2)'))))
+      .toBe('hypot(x, y, hypot(u, v))');
+  });
+
+  it.each([
+    'sqrt(x*x + (y*y + z*z))',
+    'sqrt(x*x + y*y + z*z + u*u)',
+    'sqrt(x*y + z*z)',
+    'sqrt(pow(random(), 2) + y*y)',
+    'sqrt(rand(x)*rand(x) + y*y)',
+    'sqrt(pos*pos + y*y)',
+    'sqrt(vec2(x, y)^2 + y*y)',
+  ])('keeps %s', (source) => {
+    const expr = firstExpr(source);
+    expect(optimizeNorms(expr)).toEqual(expr);
+  });
+
+  it('requires the caller to confirm the shape of identifier bases when given a shape check', () => {
+    const expr = firstExpr('sqrt(x*x + y*y)');
+    expect(optimizeNorms(expr, (name) => name === 'y')).toEqual(expr);
   });
 });
 
@@ -454,7 +509,7 @@ describe('simplifyExpr', () => {
   });
 
   it('rewrites 0-e to a negation (-e)', () => {
-    expect(sim('0 - x')).toBe('(-x)');
+    expect(sim('0 - x')).toBe('-x');
   });
 
   it('folds multiplicative identities (1*e, e*1)', () => {
@@ -468,46 +523,46 @@ describe('simplifyExpr', () => {
 
   it('drops unary + but keeps unary -', () => {
     expect(sim('+x')).toBe('x');
-    expect(sim('-x')).toBe('(-x)');
+    expect(sim('-x')).toBe('-x');
   });
 
   it('reduces ^2 to (base*base) for expression and deterministic-call bases', () => {
-    expect(sim('x^2')).toBe('(x * x)');
-    expect(sim('(x+y)^2')).toBe('((x + y) * (x + y))');
+    expect(sim('x^2')).toBe('x * x');
+    expect(sim('(x+y)^2')).toBe('(x + y) * (x + y)');
     // Deterministic calls are safe to square as a product (IEEE pow(x,2)==x*x).
-    expect(sim('sin(x)^2')).toBe('(sin(x) * sin(x))');
+    expect(sim('sin(x)^2')).toBe('sin(x) * sin(x)');
   });
 
-  it('keeps ^2 as pow when the base holds a nondeterministic call', () => {
+  it('keeps ^2 when the base holds a nondeterministic call', () => {
     // random() has a unique salt per call: rand(a)^2 != rand(a)*rand(b). The
     // hasNonsimplifiableCall guard must refuse the reduction.
-    expect(sim('random()^2')).toBe('pow(rand(SEED), 2)');
+    expect(sim('random()^2')).toBe('rand(SEED) ^ 2');
   });
 
   it('leaves non-2 exponents untouched', () => {
-    expect(sim('x^3')).toBe('pow(x, 3)');
-    expect(sim('x^0.5')).toBe('pow(x, 0.5)');
+    expect(sim('x^3')).toBe('x ^ 3');
+    expect(sim('x^0.5')).toBe('x ^ 0.5');
   });
 
   it('folds 0*e to 0 only when e is zero-safe (no call, / or ^ inside)', () => {
     expect(sim('0 * x')).toBe('0');
     expect(sim('x * 0')).toBe('0');
     // Calls can be non-finite per isZeroSafe; 0*e is not guaranteed -> keep.
-    expect(sim('0 * random()')).toBe('(0 * rand(SEED))');
-    expect(sim('0 * (x^3)')).toBe('(0 * pow(x, 3))');
-    expect(sim('0 * (x % 0)')).toBe('(0 * (x % 0))');
-    expect(sim('0 * (x * 1e308)')).toBe('(0 * (x * 1e+308))');
+    expect(sim('0 * random()')).toBe('0 * rand(SEED)');
+    expect(sim('0 * (x^3)')).toBe('0 * x ^ 3');
+    expect(sim('0 * (x % 0)')).toBe('0 * (x % 0)');
+    expect(sim('0 * (x * 1e308)')).toBe('0 * (x * 1e+308)');
   });
 
   it('simplifies bottom-up (inner identity folds before the outer ^2)', () => {
     // (x+0)^2 -> x^2 -> (x*x)
-    expect(sim('(x+0)^2')).toBe('(x * x)');
+    expect(sim('(x+0)^2')).toBe('x * x');
   });
 
   it('does not constant-fold plain arithmetic (literals preserved verbatim)', () => {
     // 2^2 -> (2*2) (the ^=2 rule), but 2*3 stays 2*3 (no numeric folding).
-    expect(sim('2^2')).toBe('(2 * 2)');
-    expect(sim('2 * 3')).toBe('(2 * 3)');
+    expect(sim('2^2')).toBe('2 * 2');
+    expect(sim('2 * 3')).toBe('2 * 3');
   });
 });
 

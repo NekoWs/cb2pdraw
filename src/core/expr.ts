@@ -468,6 +468,7 @@ const MATH_CALLS: Record<string, (...args: number[]) => number> = {
   signum: Math.sign,
   sin: Math.sin,
   sqrt: Math.sqrt,
+  hypot: (x, y, z) => Math.sqrt(z === undefined ? x * x + y * y : x * x + y * y + z * z),
   tan: Math.tan,
   trunc: Math.trunc,
   toRadians: (x) => x * (Math.PI / 180),
@@ -489,12 +490,14 @@ const CALL_ARITIES = new Map<string, readonly number[]>([
     'round', 'sign', 'sin', 'sqrt', 'tan', 'trunc', 'ln', 'int', 'float', 'bool',
     'fract', 'rand', 'signum', 'toRadians', 'toDegrees',
   ].map((name) => [name, [1]] as const),
-  ...['atan2', 'max', 'min', 'pow', 'mod', 'step', 'norm', 'hash', 'vec2']
+  ...['atan2', 'max', 'min', 'pow', 'mod', 'step', 'norm', 'hash', 'vec2', 'distance']
     .map((name) => [name, [2]] as const),
   ...['clamp', 'mix', 'lerp', 'smoothstep', 'ease_linear', 'ease_in_out',
-    'ease_out_back', 'vec', 'vec3', 'rgb']
+    'ease_out_back', 'vec', 'vec3', 'rgb', 'spherical', 'hsv']
     .map((name) => [name, [3]] as const),
   ['random', [0]],
+  ['hypot', [2, 3]],
+  ['polar', [2, 3]],
   ['vec4', [4]],
   ['color', [3, 4]],
   ['noise', [3, 4]],
@@ -680,17 +683,42 @@ export function scanWriteReadOrder(program: Program | null): {
 }
 
 // ---------------------------------------------------------------------------
-// Algebraic simplification pre-pass (benchmark §2: strength reduction +
-// constant folding). Applied at translation entry points that feed hot
-// per-particle/per-tick text (conditional predicate, flat-E right-hand
-// sides); the block/parameter/static translators keep the raw AST so their
-// output stays byte-identical.
+// Algebraic simplification on the legacy tree before formula lowering.
 // ---------------------------------------------------------------------------
 
 /** Calls that must not be duplicated or rearranged: non-deterministic
  *  (random()/rand()/hash()) or unbounded-magnitude (noise()/fbm()) sources.
  *  `hasRandom` only knows `random`; these guards are deliberately broader. */
 const NON_SIMPLIFIABLE_CALLS = new Set(['random', 'rand', 'hash', 'noise', 'fbm']);
+const SCALAR_CALLS = new Set([
+  ...Object.keys(MATH_CALLS),
+  'clamp', 'step', 'norm', 'smoothstep', 'ease_in_out', 'ease_out_back',
+  'map_range', 'remap', 'length', 'distance',
+]);
+
+function defaultScalarId(name: string): boolean {
+  return name !== 'pos' && name !== 'color' && name !== 'initial' && name !== 'initial.pos';
+}
+
+export function isScalar(e: Expr, isScalarId = defaultScalarId): boolean {
+  switch (e.k) {
+    case 'num':
+      return true;
+    case 'id':
+      return isScalarId(e.name);
+    case 'un':
+      return e.op === '!' || isScalar(e.e, isScalarId);
+    case 'bin':
+      return COMPARISON_OPERATORS.has(e.op) || LOGICAL_OPERATORS.has(e.op)
+        || (isScalar(e.a, isScalarId) && isScalar(e.b, isScalarId));
+    case 'tern':
+      return isScalar(e.a, isScalarId) && isScalar(e.b, isScalarId);
+    case 'call':
+      return SCALAR_CALLS.has(e.name);
+    case 'tuple':
+      return false;
+  }
+}
 
 export function hasNonsimplifiableCall(e: Expr): boolean {
   switch (e.k) {
@@ -735,7 +763,7 @@ function isZeroSafe(e: Expr): boolean {
 /**
  * Value-preserving algebraic simplification, bottom-up:
  *  - `base^2` → `base * base` when the exponent is the literal 2 and the
- *    base contains no non-simplifiable call (IEEE: `pow(x,2)` and `x*x`
+ *    base is scalar and contains no non-simplifiable call (IEEE: `pow(x,2)` and `x*x`
  *    agree bit-for-bit for every finite x, and Inf/NaN/±0 map identically);
  *  - `0+e`, `e+0`, `e-0` → `e`; `0-e` → `-e` (exact: `0-e === -e` in IEEE);
  *  - `1*e`, `e*1`, `e/1` → `e` (exact for all finite/Inf/NaN inputs);
@@ -760,7 +788,7 @@ export function simplifyExpr(e: Expr): Expr {
       const bNum = b.k === 'num' ? b : undefined;
       switch (e.op) {
         case '^':
-          if (bNum !== undefined && bNum.v === 2 && !hasNonsimplifiableCall(a)) {
+          if (bNum !== undefined && bNum.v === 2 && isScalar(a, defaultScalarId) && !hasNonsimplifiableCall(a)) {
             return { k: 'bin', op: '*', a, b: a };
           }
           return { k: 'bin', op: '^', a, b };
@@ -802,15 +830,6 @@ export function simplifyExpr(e: Expr): Expr {
 // Translation to pdraw formulas (spec §6.1)
 // ---------------------------------------------------------------------------
 
-export interface TranslateCtx {
-  /** Resolve a bare identifier to a pdraw expression string, or undefined. */
-  bind(name: string): string | undefined;
-  /** Unknown identifier hook (diagnostics). */
-  unknownId(name: string): void;
-  /** random() hook: record usage and return the full deterministic rand() expr. */
-  random(): string;
-}
-
 const CALL_ALIASES: ReadonlyMap<string, string> = new Map([
   ['mix', 'ease_linear'],
   ['lerp', 'ease_linear'],
@@ -824,73 +843,200 @@ export const PASSTHROUGH_CALLS = new Set([...CALL_ARITIES.keys()].filter(
   (name) => !['random', 'log10', 'toRadians', 'toDegrees'].includes(name) && !CALL_ALIASES.has(name),
 ));
 
-function booleanResult(source: string, asPredicate: boolean): string {
-  return asPredicate ? source : `(${source} ? 1 : 0)`;
+export interface FormulaCtx {
+  /** Resolve a legacy identifier to a target formula. */
+  bind(name: string): Expr | undefined;
+  /** Report an unknown read or a formula that could not be lowered. */
+  unknownId(name: string): void;
+  /** Create one deterministic random sample for this occurrence. */
+  random(): Expr;
 }
 
-function invalidScalarTuple(ctx: TranslateCtx): string {
-  ctx.unknownId('tuple in scalar expression');
-  return '0';
-}
+const formulaNumber = (v: number): Expr => ({ k: 'num', v, text: fmt(v) });
+const formulaId = (name: string): Expr => ({ k: 'id', name });
+const formulaCall = (name: string, args: Expr[]): Expr => ({ k: 'call', name, args });
 
-export function translateExpr(e: Expr, ctx: TranslateCtx, asPredicate = false): string {
+/** Bind legacy reads and convert boolean values used as numbers to 0/1. */
+export function lowerFormula(e: Expr, ctx: FormulaCtx, asPredicate = false): Expr {
+  const invalid = (name: string): Expr => {
+    ctx.unknownId(name);
+    return formulaNumber(0);
+  };
+  const boolean = (c: Expr): Expr =>
+    asPredicate ? c : { k: 'tern', c, a: formulaNumber(1), b: formulaNumber(0) };
+  const invalidTuple = () => invalid('tuple in scalar expression');
   switch (e.k) {
     case 'num':
-      if (Number.isFinite(e.v)) return fmt(e.v);
-      ctx.unknownId('non-finite number');
-      return '0';
+      return Number.isFinite(e.v) ? e : invalid('non-finite number');
     case 'id': {
       const bound = ctx.bind(e.name);
-      if (!asPredicate && (e.name === 'true' || e.name === 'false') && (bound === undefined || bound === e.name)) {
-        return e.name === 'true' ? '1' : '0';
+      if (e.name === 'true' || e.name === 'false') {
+        if (!asPredicate && (bound === undefined || (bound.k === 'id' && bound.name === e.name))) {
+          return formulaNumber(e.name === 'true' ? 1 : 0);
+        }
+        return bound ?? e;
       }
-      if (bound !== undefined) return bound;
-      if (e.name === 'true' || e.name === 'false') return e.name;
-      // v1.3 narrowing (spec §6.1/§8): an unbound read degrades to the
-      // compile-time constant `0` — never emitted verbatim, because a bare
-      // unknown identifier hard-fails the target validator. Built-in/legacy
-      // passthrough names resolve inside ctx.bind and never reach here.
-      ctx.unknownId(e.name);
-      return '0';
+      return bound ?? invalid(e.name);
     }
     case 'un': {
-      if (e.e.k === 'tuple') return invalidScalarTuple(ctx);
-      if (e.op === '!') return booleanResult(`!(${translateExpr(e.e, ctx, true)})`, asPredicate);
-      const inner = translateExpr(e.e, ctx);
-      if (e.op === '-') return `(-${inner})`;
-      return `(+${inner})`;
+      if (e.e.k === 'tuple') return invalidTuple();
+      const inner = lowerFormula(e.e, ctx, e.op === '!');
+      if (e.op === '+') return inner;
+      const source: Expr = { ...e, e: inner };
+      return e.op === '!' ? boolean(source) : source;
     }
     case 'bin': {
-      if (e.a.k === 'tuple' || e.b.k === 'tuple') return invalidScalarTuple(ctx);
+      if (e.a.k === 'tuple' || e.b.k === 'tuple') return invalidTuple();
       const logical = LOGICAL_OPERATORS.has(e.op);
-      const a = translateExpr(e.a, ctx, logical);
-      const b = translateExpr(e.b, ctx, logical);
-      if (e.op === '^') return `pow(${a}, ${b})`;
       const op = e.op === '&' ? '&&' : e.op === '|' ? '||' : e.op;
-      const source = `(${a} ${op} ${b})`;
-      return logical || COMPARISON_OPERATORS.has(op) ? booleanResult(source, asPredicate) : source;
+      const source: Expr = { k: 'bin', op, a: lowerFormula(e.a, ctx, logical), b: lowerFormula(e.b, ctx, logical) };
+      return logical || COMPARISON_OPERATORS.has(op) ? boolean(source) : source;
     }
     case 'tern':
-      if (e.c.k === 'tuple' || e.a.k === 'tuple' || e.b.k === 'tuple') return invalidScalarTuple(ctx);
-      return `(${translateExpr(e.c, ctx, true)} ? ${translateExpr(e.a, ctx, asPredicate)} : ${translateExpr(e.b, ctx, asPredicate)})`;
+      if (e.c.k === 'tuple' || e.a.k === 'tuple' || e.b.k === 'tuple') return invalidTuple();
+      return {
+        k: 'tern',
+        c: lowerFormula(e.c, ctx, true),
+        a: lowerFormula(e.a, ctx, asPredicate),
+        b: lowerFormula(e.b, ctx, asPredicate),
+      };
     case 'call': {
-      if (!CALL_ARITIES.get(e.name)?.includes(e.args.length)) {
-        ctx.unknownId(e.name + '()');
-        return '0';
-      }
+      if (!CALL_ARITIES.get(e.name)?.includes(e.args.length)) return invalid(e.name + '()');
       if (e.name === 'random') return ctx.random();
-      if (e.args.some((arg) => arg.k === 'tuple')) return invalidScalarTuple(ctx);
-      const args = e.args.map((a) => translateExpr(a, ctx));
-      if (e.name === 'log10') return `(log(${args[0]}) / log(10))`;
-      if (e.name === 'toRadians') return `(${args[0]} * DEG2RAD)`;
-      if (e.name === 'toDegrees') return `(${args[0]} * RAD2DEG)`;
-      if (e.name === 'color' && args.length === 3) args.push('1');
-      const source = `${CALL_ALIASES.get(e.name) ?? e.name}(${args.join(', ')})`;
-      return e.name === 'bool' ? booleanResult(source, asPredicate) : source;
+      if (e.args.some((arg) => arg.k === 'tuple')) return invalidTuple();
+      const args = e.args.map((arg) => lowerFormula(arg, ctx));
+      if (e.name === 'log10') {
+        return { k: 'bin', op: '/', a: formulaCall('log', args), b: formulaCall('log', [formulaNumber(10)]) };
+      }
+      if (e.name === 'toRadians' || e.name === 'toDegrees') {
+        const factor = e.name === 'toRadians' ? 'DEG2RAD' : 'RAD2DEG';
+        return { k: 'bin', op: '*', a: args[0]!, b: formulaId(factor) };
+      }
+      if (e.name === 'color' && args.length === 3) args.push(formulaNumber(1));
+      const source = formulaCall(CALL_ALIASES.get(e.name) ?? e.name, args);
+      return e.name === 'bool' ? boolean(source) : source;
     }
     case 'tuple':
-      return invalidScalarTuple(ctx);
+      return invalidTuple();
   }
+}
+
+const FORMULA_PRECEDENCE = new Map([
+  ['||', 1], ['&&', 2],
+  ['==', 3], ['!=', 3],
+  ['<', 4], ['>', 4], ['<=', 4], ['>=', 4],
+  ['+', 5], ['-', 5],
+  ['*', 6], ['/', 6], ['%', 6],
+  ['^', 7],
+]);
+const UNARY_PRECEDENCE = 8;
+
+/** Print a lowered formula with the grouping required by both target parsers. */
+export function printFormula(e: Expr): string {
+  function render(node: Expr, min = 0): string {
+    let precedence: number;
+    let source: string;
+    switch (node.k) {
+      case 'num':
+        source = fmt(node.v);
+        precedence = source.startsWith('-') ? UNARY_PRECEDENCE : Infinity;
+        break;
+      case 'id':
+        return node.name;
+      case 'call':
+        return `${node.name}(${node.args.map((arg) => render(arg)).join(', ')})`;
+      case 'tuple':
+        throw new ExprParseError('tuple in target formula');
+      case 'tern':
+        precedence = 0;
+        source = `${render(node.c, 1)} ? ${render(node.a)} : ${render(node.b)}`;
+        break;
+      case 'un': {
+        precedence = UNARY_PRECEDENCE;
+        const operand = render(node.e, precedence);
+        // ParticleDrawing lexes adjacent minus signs as predecrement.
+        source = node.op === '-' && operand.startsWith('-') ? `-(${operand})` : node.op + operand;
+        break;
+      }
+      case 'bin': {
+        precedence = FORMULA_PRECEDENCE.get(node.op)!;
+        const power = node.op === '^';
+        // The runtimes disagree about the relative precedence of unary and ^.
+        // Group a unary base of ^ explicitly, as well as any ^ under unary.
+        const unaryBase = node.a.k === 'un' || (node.a.k === 'num' && node.a.v < 0);
+        const leftMin = power && unaryBase ? Infinity : precedence + Number(power);
+        const rightMin = precedence + Number(!power);
+        source = `${render(node.a, leftMin)} ${node.op} ${render(node.b, rightMin)}`;
+        break;
+      }
+    }
+    return precedence < min ? `(${source})` : source;
+  }
+  return render(e);
+}
+
+export function sameFormula(a: Expr, b: Expr): boolean {
+  if (a === b) return true;
+  switch (a.k) {
+    case 'num':
+      return b.k === 'num' && Object.is(a.v, b.v);
+    case 'id':
+      return b.k === 'id' && a.name === b.name;
+    case 'un':
+      return b.k === 'un' && a.op === b.op && sameFormula(a.e, b.e);
+    case 'bin':
+      return b.k === 'bin' && a.op === b.op && sameFormula(a.a, b.a) && sameFormula(a.b, b.b);
+    case 'tern':
+      return b.k === 'tern' && sameFormula(a.c, b.c) && sameFormula(a.a, b.a) && sameFormula(a.b, b.b);
+    case 'call':
+      return b.k === 'call' && a.name === b.name && a.args.length === b.args.length
+        && a.args.every((arg, i) => sameFormula(arg, b.args[i]!));
+    case 'tuple':
+      return false;
+  }
+}
+
+/** Compress exact two- or three-axis scalar norms without reassociating sums. */
+export function optimizeNorms(e: Expr, isScalarId = defaultScalarId): Expr {
+  function squaredBase(node: Expr): Expr | undefined {
+    let base: Expr | undefined;
+    if (node.k === 'bin') {
+      if (node.op === '*' && sameFormula(node.a, node.b)) base = node.a;
+      if (node.op === '^' && node.b.k === 'num' && node.b.v === 2) base = node.a;
+    }
+    if (node.k === 'call' && node.name === 'pow' && node.args.length === 2) {
+      const [arg, exponent] = node.args;
+      if (exponent?.k === 'num' && exponent.v === 2) base = arg;
+    }
+    return base && isScalar(base, isScalarId) && !hasNonsimplifiableCall(base) ? base : undefined;
+  }
+
+  function visit(node: Expr): Expr {
+    switch (node.k) {
+      case 'num':
+      case 'id':
+        return node;
+      case 'un':
+        return { ...node, e: visit(node.e) };
+      case 'bin':
+        return { ...node, a: visit(node.a), b: visit(node.b) };
+      case 'tern':
+        return { ...node, c: visit(node.c), a: visit(node.a), b: visit(node.b) };
+      case 'tuple':
+        return { ...node, items: node.items.map(visit) };
+      case 'call': {
+        const args = node.args.map(visit);
+        const sum = args[0];
+        if (node.name === 'sqrt' && args.length === 1 && sum?.k === 'bin' && sum.op === '+') {
+          const terms = sum.a.k === 'bin' && sum.a.op === '+' ? [sum.a.a, sum.a.b, sum.b] : [sum.a, sum.b];
+          const axes = terms.map(squaredBase);
+          if (axes.every((axis) => axis !== undefined)) return formulaCall('hypot', axes);
+        }
+        return { ...node, args };
+      }
+    }
+  }
+  return visit(e);
 }
 
 // ---------------------------------------------------------------------------

@@ -62,10 +62,26 @@ describe('normal sampling and appearance', () => {
     expect(output).not.toBe(transpile(src, { seed: 43 }));
   });
 
-  it('writes precise color and uniform velocity at birth', () => {
-    expect(target(normal('5 10', '0.125 0 -0.5', '0 0 0', '0.12345 1 0.67891 0.54321'))).toContain(
-      'spawn { color.r = 0.12345; color.b = 0.67891; color.a = 0.54321; velocity.x = 0.125; velocity.z = -0.5 }',
-    );
+  it.each(['faithful', 'optimized'] as const)('puts static RGB and RGBA in look in %s mode', (mode) => {
+    const rgb = target(normal('5 10', '0 0 0', '0 0 0', '1 0.95 0.89 1'), mode);
+    expect(rgb).toContain('look texture particle:minecraft:flame color #fff2e3 glow none');
+    const rgba = target(normal('5 10', '0.125 0 -0.5', '0 0 0', '0.12345 1 0.67891 0.54321'), mode);
+    expect(rgba).toContain('spawn { velocity.x = 0.125; velocity.z = -0.5 }');
+    expect(rgba).toContain('look texture particle:minecraft:flame color #1fffad8b glow none');
+  });
+
+  it.each([0.0019, 0.9989])('keeps exact birth alpha near a visibility boundary (%s)', (alpha) => {
+    const command = target(normal('5 10', '0 0 0', '0 0 0', `1 1 1 ${alpha}`));
+    expect(command).toContain(`spawn { color.a = ${alpha} }`);
+    expect(command).not.toContain('color #');
+  });
+
+  it('preserves decimal color when motion observes it or writes a dynamic channel', () => {
+    for (const motion of ['vx=cr>0.95?1:0', 'cg=sin(t)']) {
+      const command = target(normal(`5 10 '${motion}'`, '0 0 0', '0 0 0', '0.95 0.89 1 1'), 'optimized');
+      expect(command).toContain('spawn { color.r = 0.95; color.g = 0.89 }');
+      expect(command).not.toContain('color #');
+    }
   });
 
   it('maps vanilla and resource-pack texture references and diagnoses invalid ones', () => {
@@ -125,7 +141,7 @@ describe('parameter lowering', () => {
   it('uses range values for positional time and normalized sample progress for u', () => {
     const line = parameter('parameter', 'x=t;y=u', '0.2 20', '-2 -1');
     expect(target(line)).toContain('sample range -2 -1 0.2');
-    expect(target(line)).toContain('spawn { pos.x = sample.u; pos.y = (sample.index / 5) }');
+    expect(target(line)).toContain('spawn { pos.x = sample.u; pos.y = sample.index / 5 }');
   });
 
   it('preserves polar reconstruction and per-particle RGBA', () => {
@@ -139,10 +155,17 @@ describe('parameter lowering', () => {
     expect(output).toContain('color.a = 0.4321');
   });
 
+  it('detects a constant computed RGBA color through local bindings', () => {
+    const command = target(parameter('rgbaparameter', 'x=t;k=0.5+0.25;cr=k;alpha=1/2'));
+    expect(command).toContain('look texture particle:minecraft:flame color #bfffff80 glow none');
+    expect(command).toContain('spawn { pos.x = sample.u }');
+    expect(command).not.toContain('cb_tmp_k_');
+  });
+
   it('threads a temporary through subsequent assignments with no dead declarations', () => {
     const line = parameter('parameter', 'unused=sin(t);r=2+sin(t);(x,y)=(r,r^2);z=y');
     const output = target(line);
-    expect(output).toMatch(/let \{ cb_tmp_r_\d+ = \(2 \+ sin\(sample\.u\)\); cb_tmp_y_\d+ = .* \}/);
+    expect(output).toMatch(/let \{ cb_tmp_r_\d+ = 2 \+ sin\(sample\.u\); cb_tmp_y_\d+ = .* \}/);
     expect(output).toMatch(/pos\.x = cb_tmp_r_\d+; pos\.y = .*; pos\.z = cb_tmp_y_\d+/);
     expect(output).not.toContain('unused');
   });
@@ -167,7 +190,7 @@ describe('optimized parameter curves', () => {
       .replace('0 0 0 1 1 1 1 ', '~ ~1 ~ 0.25 0.5 1 0.75 ');
     const command = target(line, 'optimized');
     expect(command).toContain('pdraw particle compose cb_parameter_1 at ~ ~1 ~');
-    expect(command).toMatch(/let (cb_tmp_r_\d+) = \(2 \+ sin\(\(-2 \+ 0\.25 \* sample\.index\)\)\);/);
+    expect(command).toMatch(/let (cb_expr_\d+) = sin\(-2 \+ 0\.25 \* sample\.index\); let cb_tmp_r_\d+ = 2 \+ \1;/);
     expect(command).toMatch(/draw curve vec3\(.*cb_tmp_r_\d+.*sample\.u.*cb_tmp_r_\d+.*\) render points samples 5/);
     expect(command).toContain('look { texture particle:minecraft:flame; color = rgb(0.25, 0.5, 1); alpha = 0.75; glow none } life 20');
     expect(target(line)).toContain('sample range -2 -0.9 0.25');
@@ -188,17 +211,19 @@ describe('optimized parameter curves', () => {
     },
   );
 
-  it('uses spherical with the native argument order for a varying or nonzero elevation', () => {
+  it('uses three-argument polar for constant height and spherical for varying height', () => {
     const line = parameter('polarparameter', 'dis=2;s1=t;s2=0.5', '1 20', '0 2');
     const constant = target(line, 'optimized');
-    expect(constant).toContain('draw curve spherical(2, sample.index, 0.5) render points samples 3');
+    expect(constant).toContain('draw curve polar(2 * cos(0.5), sample.index, 2 * sin(0.5)) render points samples 3');
     const varying = target(line.replace('s2=0.5', 's2=u'), 'optimized');
     expect(varying).toContain('draw curve spherical(2, sample.index, sample.u) render points samples 3');
+    const radius = target(line.replace('dis=2', 'dis=t+2'), 'optimized');
+    expect(radius).toMatch(/draw curve spherical\(cb_tmp_dis_\d+, sample.index, 0.5\) render points samples 3/);
   });
 
   it('keeps a zero-distance curve at the origin even when its ignored angles are nonfinite', () => {
     const line = parameter('polarparameter', 'dis=0;s1=sqrt(-1);s2=1/0');
-    expect(target(line, 'optimized')).toContain('draw curve spherical(0, 0, 0) render points samples 5');
+    expect(target(line, 'optimized')).toContain('draw curve polar(0, 0) render points samples 5');
     expect(target(line, 'optimized')).not.toMatch(/\blet\b|cb_tmp/);
   });
 
@@ -214,7 +239,7 @@ describe('optimized parameter curves', () => {
     const line = parameter('polarparameter', 'dis=2;s1=t;s2=0', '1e-10 20', '10000000000000000 10000000000000002');
     expect(target(line)).toContain('sample count 1048576');
     const command = target(line, 'optimized');
-    expect(command).toContain('draw curve polar(2, (10000000000000000 + 1e-10 * sample.index))');
+    expect(command).toContain('draw curve polar(2, 10000000000000000 + 1e-10 * sample.index)');
     expect(command).toContain('render points samples 1048576');
     expect(command).not.toMatch(/\blet\b|cb_tmp/);
   });
@@ -238,27 +263,27 @@ describe('per-particle motion and state', () => {
   it('uses independent positional and motion time bindings', () => {
     const line = parameter('tickparameter', 'x=t', "0.25 2 20 'vy=t+dy'");
     expect(target(line)).toContain('spawn { pos.x = sample.u }');
-    expect(target(line)).toContain('move { velocity.y = ((particle.ageTicks - 1) + initial.pos.y) }');
+    expect(target(line)).toContain('move { velocity.y = particle.ageTicks - 1 + initial.pos.y }');
   });
 
   it('retains fractional motion time as particle state', () => {
     const line = normal("5 20 'vx=t' 0.1");
     expect(target(line)).toContain('with state cb_motion_time 0');
-    expect(target(line)).toContain('move { velocity.x = cb_motion_time; cb_motion_time = (cb_motion_time + 0.1) }');
+    expect(target(line)).toContain('move { velocity.x = cb_motion_time; cb_motion_time = cb_motion_time + 0.1 }');
   });
 
   it('writes position-dependent recurrence to native per-particle state', () => {
     const line = conditional('null', "1 20 'a=a+dx;vy=a'");
     const command = target(line);
     expect(command).toContain('with state cb_state_a_1 0');
-    expect(command).toMatch(/cb_tmp_a_\d+ = \(particle\.ageTicks > 0 \? \(cb_state_a_1 \+ initial\.pos\.x\) : 0\)/);
-    expect(command).toMatch(/move \{ velocity\.y = cb_tmp_a_\d+; cb_state_a_1 = \(cb_state_a_1 \+ initial\.pos\.x\) \}/);
+    expect(command).toMatch(/cb_tmp_a_\d+ = particle\.ageTicks > 0 \? cb_state_a_1 \+ initial\.pos\.x : 0/);
+    expect(command).toMatch(/move \{ velocity\.y = cb_tmp_a_\d+; cb_state_a_1 = cb_state_a_1 \+ initial\.pos\.x \}/);
     expect(codes(line)).not.toContain(DIAG.PARTICLE_STATE);
   });
 
   it('uses the same velocity snapshot for tuple assignment', () => {
     const command = target(normal("5 20 '(vx,vy)=(vy+1,vx)'"));
-    expect(command).toContain('move { velocity.x = (velocity.y + 1); velocity.y = velocity.x }');
+    expect(command).toContain('move { velocity.x = velocity.y + 1; velocity.y = velocity.x }');
   });
 
   it('uses record-only assignments for later reads without setting the particle position', () => {
@@ -281,8 +306,8 @@ describe('per-particle motion and state', () => {
   it('reads the current color, clamps writes and removes destroyed particles', () => {
     const src = normal("5 20 'alpha=alpha-0.125;destroy=alpha<0.25'");
     const command = target(src);
-    expect(command).toContain('kill "(particle.ageTicks > 0 && ');
-    expect(command).toContain('move { color.a = clamp((color.a - 0.125), 0, 1) }');
+    expect(command).toContain('kill "particle.ageTicks > 0 && ');
+    expect(command).toContain('move { color.a = clamp(color.a - 0.125, 0, 1) }');
     expect(command).not.toContain('scale =');
     expect(codes(src)).not.toContain(DIAG.DESTROY);
   });
@@ -296,11 +321,43 @@ describe('per-particle motion and state', () => {
   });
 });
 
+describe('optimized formulas', () => {
+  it('shares the repeated ripple radius and the age-adjusted motion phase', () => {
+    const radius = 'sqrt(x*x+z*z)';
+    const phase = 'sqrt(dx^2+dz^2)-0.06*t-0.03';
+    const line = conditional(`${radius}>0.2 & ${radius}<2`,
+      `0.5 20 'vx=sin(${phase});vy=cos(${phase});vz=exp(-(${phase}));alpha=abs(${phase})'`);
+    const faithful = target(line);
+    expect(faithful).toContain('sqrt(pos.x * pos.x + pos.z * pos.z) > 0.2 && sqrt(pos.x * pos.x + pos.z * pos.z) < 2');
+    expect(faithful).not.toContain('hypot(');
+
+    const optimized = target(line, 'optimized');
+    expect(optimized).toMatch(/(cb_expr_\d+) = hypot\(pos.x, pos.z\).*filter "\1 > 0.2 && \1 < 2"/);
+    expect(optimized).toMatch(/(cb_expr_\d+) = particle.ageTicks > 0 \? hypot\(initial.pos.x, initial.pos.z\) - 0.06 \* \(particle.ageTicks - 1\) - 0.03 : 0.*move \{ velocity.x = sin\(\1\); velocity.y = cos\(\1\); velocity.z = exp\(-\1\); color.a = clamp\(abs\(\1\), 0, 1\)/);
+    expect(optimized.match(/hypot\(/g)).toHaveLength(2);
+  });
+
+  it('reevaluates a shared expression against the filter and motion snapshots', () => {
+    const radius = 'sqrt(x*x+y*y+z*z)';
+    const command = target(conditional(`${radius}<2`, `0.5 20 'vy=${radius}-1'`), 'optimized');
+    expect(command).toMatch(/(cb_expr_\d+) = hypot\(pos.x, pos.y, pos.z\).*filter "\1 < 2" move \{ velocity.y = \1 - 1 \}/);
+  });
+
+  it('keeps potentially throwing division inside a lazy branch and random salts distinct', () => {
+    const line = parameter('parameter', 'x=t==0?1:sin(1/t);y=t==0?2:sin(1/t);z=exp(random())+exp(random())');
+    const command = target(line, 'optimized');
+    expect(command).toContain('vec3(0.25 * sample.index == 0 ? 1 : sin(1 / (0.25 * sample.index))');
+    expect(command.match(/sin\(1 \/ /g)).toHaveLength(2);
+    expect(command).toContain('exp(rand(sample.index * 7919 + 20240614)) + exp(rand(sample.index * 7919 + 20240615))');
+    expect(command).not.toContain('let cb_expr_');
+  });
+});
+
 describe('conditional backends and grid budgets', () => {
   it('uses native compose filtering for a static relative grid and keeps its sample locals', () => {
     const command = target(conditional('r=x*x+z*z;r<3'));
     expect(command).toContain('pdraw particle compose cb_cond_1 at ~ ~1 ~');
-    expect(command).toMatch(/where \(.*sample\.pos\.x.*< 3\)\) render points/);
+    expect(command).toContain('where (sample.pos.x * sample.pos.x + sample.pos.z * sample.pos.z < 3) render points');
     expect(command).not.toContain('cb_tmp_r_');
   });
 

@@ -148,7 +148,7 @@ describe('field-context diagnostics', () => {
     const src = tickLine('destroy=1');
     const r = transpileDetailed(src);
     expect(find(src, DIAG.DESTROY)).toBeUndefined();
-    expect(r.output).toContain('kill "(particle.ageTicks > 0 && (1) != 0)"');
+    expect(r.output).toContain('kill "particle.ageTicks > 0 && 1 != 0"');
   });
 
   it('a parameter expression that writes no position field is W-NOPOS (info)', () => {

@@ -39,8 +39,8 @@ tests/                   Vitest suites (parser, expressions, codegen,
                          diagnostic catalog, golden output lock, web lib)
 ```
 
-Data flow: `input text → lexArgs/parseInputLine → ParsedUnit IR → translateExpr
-/ static extraction → emitter lines → joined mcfunction text`, with every
+Data flow: `input text → lexArgs/parseInputLine → ParsedUnit IR → formula lowering
+and optimization → command lines → joined mcfunction text`, with every
 diagnostic emitted both in the structured result and as an in-file comment
 annotation (`# [cb2pdraw:W-CODE] message`).
 
