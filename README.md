@@ -46,6 +46,9 @@ annotation (`# [cb2pdraw:W-CODE] message`).
 
 ## Build & test
 
+After validating changes, commit the files for the current task and push the
+current branch to its configured upstream. Honor requests to defer either step.
+
 ```sh
 npm install
 npm run build          # build:core (tsc → dist/) + build:web (Vite → dist-web/)
