@@ -5,15 +5,15 @@ Standalone TypeScript transpiler from legacy particle MOD command lines
 `/particlex` hyphenated families) to [ParticleDrawing](https://github.com/lxsgaming/VulcanCalibrator)
 `/pdraw` mcfunction command blocks.
 
-- **Spec-first**: `docs/pdraw-target-spec.md` (v1.4.0) defines the compiler contract.
+- **Spec-first**: `docs/pdraw-target-spec.md` (v1.5.0) defines the compiler contract.
   Any codegen text change goes through a spec edit + version bump + golden
-  revalidation (spec §12). Diagnostic codes are stable and append-only.
+  revalidation. Diagnostic codes are stable and append-only.
 - **Deterministic**: fixed default seed `20240613`; the same input always
   produces the same output byte-for-byte.
 - **Integration gate passed**: generated golden output was validated with
   ParticleViewer's headless renderer (`tools/render.ts --validate-only`)
-  with 0 errors (spec §10.3). ParticleDrawing and ParticleViewer trees are
-  strictly read-only references.
+  with 0 errors. ParticleDrawing and ParticleViewer trees are strictly read-only
+  references.
 
 ## Architecture
 
@@ -32,7 +32,7 @@ src/
   web/             browser workbench — pure logic in lib/, DOM wiring in
                    main.ts, theme in styles.css, Vite entry index.html
 docs/
-  pdraw-target-spec.md   the normative spec (v1.4.0)
+  pdraw-target-spec.md   the normative spec (v1.5.0)
 fixtures/
   sample.mcfunction      multi-family compilation and diagnostic fixture
 tests/                   Vitest suites (parser, expressions, codegen,
@@ -63,6 +63,13 @@ The golden suite locks: unit/command counts, the exact header line,
 byte-identical reruns, the 32 KB single-command argv limit, emitter grammar,
 and the full diagnostic-code census for `fixtures/sample.mcfunction`.
 
+The share compatibility suite uses Node.js 22.18+ and the actual ParticleViewer
+decoder and parser. Check out ParticleViewer at `b3945c9` next to cb2pdraw and run
+`npm ci` in ParticleViewer. Set `PARTICLE_VIEWER_CHECKOUT` if it lives elsewhere.
+Run `npm test -- tests/particle-viewer-parity.test.ts` to run just this suite.
+GitHub Actions checks out the pinned revision, and a standalone local checkout
+skips the suite when neither a sibling checkout nor an explicit path is present.
+
 ## CLI usage
 
 ```
@@ -87,7 +94,7 @@ node dist/cli/index.js fixtures/sample.mcfunction --out out.mcfunction
 
 ## Web workbench
 
-A dependency-free (no UI framework) static compiler workbench for trying the
+A static compiler workbench for trying the
 transpiler in the browser: paste or drop MOD command lines, pick mode/seed,
 and get live `/pdraw` output with diagnostics.
 
@@ -99,10 +106,12 @@ npm run build:web      # static site → dist-web/ (open index.html directly)
 - **Toolbar**: choose a conversion mode, a deterministic seed, or a built-in
   preset. The readable view preserves continuation markers and diagnostic
   comments. The single-line view shows the commands used in the download.
-- **Input panel**: paste, drop, or import an `.mcfunction` file. Diagnostics
+- **Input panel**: paste commands, or drop or select an `.mcfunction` or `.txt` file. Diagnostics
   link back to their source lines.
-- **Output panel**: preview with ParticleViewer, copy the current format, or
-  download a Java datapack-compatible `.mcfunction` with one command per line.
+- **Output panel**: open the current result in ParticleViewer's preview or editor
+  using a compressed URL fragment, copy it, or download a Java datapack-compatible
+  `.mcfunction` with one command per line. Downloads use `<input>-pdraw.mcfunction`
+  when the input came from a file.
 
 The compiler uses ParticleDrawing's native sampling, birth filters, movement,
 particle state and removal. Tick parameters emit each sample once at the

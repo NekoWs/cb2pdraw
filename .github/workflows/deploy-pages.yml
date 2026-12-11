@@ -21,6 +21,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Checkout ParticleViewer for share compatibility tests
+        uses: actions/checkout@v4
+        with:
+          repository: NekoWs/ParticleViewer
+          ref: b3945c9cfc8e53a78a017b08a8af8a240fd82463
+          path: .integration/ParticleViewer
+          persist-credentials: false
+
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -28,10 +36,14 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: |
+          npm ci
+          npm ci --prefix .integration/ParticleViewer --omit=dev --ignore-scripts
 
       - name: Run tests
-        run: npx vitest run
+        env:
+          PARTICLE_VIEWER_CHECKOUT: .integration/ParticleViewer
+        run: npm test
 
       - name: Build web workbench
         run: npm run build:web

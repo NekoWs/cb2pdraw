@@ -1,6 +1,6 @@
 # cb2pdraw 代码生成规格
 
-版本 1.4.0。目标引擎为支持统一公式命名空间、条件组合采样和原生发光模式的 ParticleDrawing。开发时以本地 ParticleDrawing 源码为准，用 ParticleViewer 核验命令与预览。两份参考仓库保持只读。涉及代码生成的行为先更新本规格，再修改编译器并重跑集成校验。
+版本 1.5.0。目标引擎以 ParticleDrawing `5afbaa9b`（网络协议 64）的源码为准，使用 ParticleViewer `b3945c9` 核验命令、预览与分享链接。两份参考仓库保持只读。涉及代码生成的行为先更新本规格，再修改编译器并重跑集成校验。
 
 ## 输入与入口
 
@@ -22,11 +22,19 @@
 
 参数族只选择能完整读取起止值和表达式的头部布局。有竞争时优先带引号或非数字的表达式实参，其次选择原生家族布局，再兼容仅颜色、仅速度或省略头部。自定义资源、带表达式的组删除、组变更及其他未识别的家族生成诊断注释。
 
+## 网页文件与预览
+
+- 源码框接受粘贴、选择文件或拖入一个 UTF-8 `.mcfunction` 或 `.txt` 文件。下载始终生成 Java 数据包可用的 `.mcfunction`，每条命令占一行，去除续行符、注释及命令的前导 `/`，并以 LF 结尾。导入文件 `名称.mcfunction` 或 `名称.txt` 后默认下载为 `名称-pdraw.mcfunction`。
+- 打开 ParticleViewer 编辑器或预览时，分享完整的当前输出。按 `b3945c9` 的 `share-payload.ts` 将 `{ "v": 1, "c": "当前输出" }` 序列化为 UTF-8 JSON（最多 16 MiB），用 `fflate` 以 level 9 进行原始 DEFLATE 压缩，再编码为无填充的 base64url，写入 `url.hash` 的 `#p=`。预览查询参数为 `?preview=1&timeline=1`，编辑器直达链接没有查询参数。浏览器的 HTTP 请求不携带片段。ParticleViewer 预览页的 `editorLink` 清除预览选项并保留片段，编辑器重新解码同一份文本。
+- 超过载荷上限或 Chromium 导航支持的 2 MiB URL 长度时，网页提示下载 `.mcfunction` 后在 ParticleViewer 中导入。
+
 ## 采样与发射
 
 普通命令用 `sample count`，将非零散布降为按样本及轴分盐的 Box–Muller 高斯偏移。参数命令优先用 `sample range`，以 `sample.u` 作为位置程序的 legacy `t`；若裁剪后的浮点端点无法稳定表达所需计数，则用 `sample count` 和显式索引公式。位置程序中的裸 `u` 是归一化进度。笛卡尔位置映射到 `pos.x/y/z`；极坐标按 `dis * (cos(s2)*cos(s1), sin(s2), cos(s2)*sin(s1))` 还原。无位移轴省略。
 
 优化模式将没有速度、运动程序、分组和跨样本状态的 `parameter` 与 `polarparameter` 转成 `compose draw curve … render points samples`。组合采样沿用原候选数，以 `起点 + 样本索引 × 步长` 还原 `t`。常量和简单采样别名直接内联，仍被坐标读取的复杂中间计算保留为 `let`。需要无限寿命或读取粒子运行时数据的位置程序继续使用发射器。
+
+ParticleDrawing `5afbaa9b` 的 `render points max_gap` 可按外层 `repeat` 或 `along path` 的副本独立细分曲线。细分发生在第 0 刻，曲线公式可读取 `sample.u`、时钟和副本变量，采样布局确定后才能读取 `sample.index`、`sample.ordinal` 和 `sample.count`。独立细分时这三个量按副本计算，`i` 为 `where` 筛选前的扁平绘制序号。`render ribbon max_gap` 对各副本同步细分并共用参数表，保持相同顶点数。cb2pdraw 继续生成固定 `samples`，以保留 legacy 采样位置与计数。
 
 极坐标曲线使用 ParticleDrawing 的坐标函数。仰角 `s2` 可确定为零时生成 `polar(dis, s1)`。半径和仰角均为常量时可用 `polar` 的第三个参数表达固定高度，平面半径取 `dis * cos(s2)`，高度取 `dis * sin(s2)`。其余情况生成 `spherical(dis, s1, s2)`。`s1` 为从 +X 朝 +Z 的方位角，`s2` 为从 XZ 平面朝 +Y 的仰角，单位均为弧度。
 
@@ -60,5 +68,7 @@
 `src/core/diagnostics.ts` 保存完整的稳定代码清单，代码只增不复用。`W-AGEINF`、`W-DESTROY`、`W-PARTICLE-STATE` 和 `W-GATED` 原有情形已经有原生实现，对应代码保留。`W-LIFECLAMP` 表示有限寿命被截断，`W-SAMPLE-STATE` 表示未复现旧模组的跨样本内存，`I-BURST-BATCHED` 表示原本一次完成的候选遍历被分到多刻。
 
 运行 `npm test`、`npm run typecheck:web` 和 `npm run build`。将 `fixtures/sample.mcfunction`、网页预设和新增回归用例按两种模式编译。每份可读结果和去续行结果都用 ParticleViewer 的 `tools/render.ts --validate-only --command-file <文件>` 通过校验。涉及出生、运动、移除或网格裁剪的变更还应核对实际帧的粒子数量、位置与颜色。
+
+分享回归测试将五个网页预设合为数百条命令，调用实际 ParticleViewer 源码解码编辑器、预览、预览转编辑器链接，再核对恢复文本的 UTF-8 字节和解析诊断。
 
 目标行为对应 ParticleDrawing 的 `doc/composed-drawing.md`、`doc/particle-commands.md`、`doc/command-v2-design.md`、`ParticleSampling.kt` 及 `RecipeRuntime.kt`。旧命令行为以 ExParticle 的 `ParameterCommand`、`ParticleUtil`、`GroupUtil` 和 `CodeGen` 为参考。

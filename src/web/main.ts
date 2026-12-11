@@ -19,6 +19,7 @@ import {
 } from './lib/compile.js';
 import { highlightLine } from './lib/highlight.js';
 import { toSingleLine } from './lib/format.js';
+import { buildParticleViewerUrl } from './lib/viewer-link.js';
 import {
   badgeLabels,
   commandCountLabel,
@@ -30,10 +31,9 @@ import {
 } from './lib/shell.js';
 import type { Diagnostic } from '../core/index.js';
 
-const PARTICLE_VIEWER_URL = 'https://nekows.github.io/ParticleViewer/';
 const DEBOUNCE_MS = 60;
 const FLASH_MS = 1400;
-const MAX_PREVIEW_URL_LENGTH = 7500;
+const IMPORT_FILE_EXTENSION = /\.(mcfunction|txt)$/i;
 
 function el<T extends HTMLElement>(id: string): T {
   const node = document.getElementById(id);
@@ -68,7 +68,9 @@ const commandCounter = el<HTMLSpanElement>('command-counter');
 
 const copyBtn = el<HTMLButtonElement>('copy-btn');
 const viewerBtn = el<HTMLButtonElement>('viewer-btn');
+const viewerEditorBtn = el<HTMLButtonElement>('viewer-editor-btn');
 const downloadBtn = el<HTMLButtonElement>('download-btn');
+const outputActions = [copyBtn, viewerBtn, viewerEditorBtn, downloadBtn];
 const outputEl = el<HTMLPreElement>('output');
 const outputScroll = el<HTMLDivElement>('output-scroll');
 const outputGutter = el<HTMLDivElement>('output-gutter');
@@ -90,6 +92,7 @@ const state = {
 let lastOutcome: CompileOutcome | null = null;
 let debounceTimer: number | undefined;
 let importVersion = 0;
+let importedFileName: string | undefined;
 
 /* ---------------------------------------------------------------- output */
 
@@ -205,7 +208,7 @@ function runCompile(): void {
   lineCounter.textContent = lineCountLabel(source === '' ? 0 : gutterCount(source));
   commandCounter.textContent = commandCountLabel(outcome.commandCount);
   outputLineCounter.textContent = lineCountLabel(outcome.output === '' ? 0 : gutterCount(outcome.output));
-  for (const button of [copyBtn, viewerBtn, downloadBtn]) {
+  for (const button of outputActions) {
     button.disabled = outcome.commandCount === 0;
   }
   updateGutter();
@@ -216,7 +219,7 @@ function scheduleCompile(): void {
   debounceTimer = window.setTimeout(runCompile, DEBOUNCE_MS);
   // Keep every action reachable while the new buffer is awaiting compilation.
   const blank = sourceEl.value.trim() === '';
-  for (const button of [copyBtn, viewerBtn, downloadBtn]) button.disabled = blank;
+  for (const button of outputActions) button.disabled = blank;
 }
 
 function currentOutcome(): CompileOutcome | null {
@@ -297,6 +300,7 @@ function setActivePreset(id: string | null): void {
 
 function loadPreset(preset: Preset): void {
   importVersion++;
+  importedFileName = undefined;
   lineCounter.title = '';
   sourceEl.value = preset.source;
   setActivePreset(preset.id);
@@ -323,13 +327,19 @@ sourceEl.addEventListener('input', () => {
 });
 
 function updateFromFile(text: string, name: string): void {
+  importedFileName = name;
   sourceEl.value = text;
   setActivePreset(null);
   runCompile();
   lineCounter.title = `已加载 ${name}`;
+  showNotice(`已导入 ${name}`);
 }
 
 async function loadFile(file: File): Promise<void> {
+  if (!IMPORT_FILE_EXTENSION.test(file.name)) {
+    showNotice('请选择 .mcfunction 或 .txt 文件。');
+    return;
+  }
   const version = ++importVersion;
   try {
     const text = await file.text();
@@ -352,6 +362,7 @@ fileInput.addEventListener('change', () => {
 
 clearBtn.addEventListener('click', () => {
   importVersion++;
+  importedFileName = undefined;
   sourceEl.value = '';
   setActivePreset(null);
   lineCounter.title = '';
@@ -376,11 +387,15 @@ editorShell.addEventListener('dragleave', (event) => {
 
 editorShell.addEventListener('drop', (event) => {
   dropVeil.hidden = true;
-  const file = event.dataTransfer?.files?.[0];
-  if (file) {
-    event.preventDefault();
-    void loadFile(file);
+  const files = event.dataTransfer?.files;
+  if (!files?.length) return;
+  event.preventDefault();
+  if (files.length > 1) {
+    showNotice('请一次拖入一个 .mcfunction 或 .txt 文件。');
+    return;
   }
+  const file = files.item(0);
+  if (file) void loadFile(file);
 });
 
 /* ------------------------------------------------- toolbar: mode/format */
@@ -514,26 +529,22 @@ copyBtn.addEventListener('click', async () => {
   }
 });
 
-viewerBtn.addEventListener('click', async () => {
+function openParticleViewer(mode: 'editor' | 'preview'): void {
   const outcome = currentOutcome();
   if (!outcome) return;
-  const text = toSingleLine(outcome.raw);
-  const url = new URL(PARTICLE_VIEWER_URL);
-  url.search = new URLSearchParams({ preview: '1', command: text }).toString();
-  if (url.href.length <= MAX_PREVIEW_URL_LENGTH) {
-    window.open(url.href, '_blank', 'noopener');
+  let url: string;
+  try {
+    url = buildParticleViewerUrl(outcome.output, mode);
+  } catch (error) {
+    const reason = error instanceof RangeError ? '结果超出分享链接大小上限' : '无法生成分享链接';
+    showNotice(`${reason}，请下载 .mcfunction 后导入 ParticleViewer。`);
     return;
   }
-  const clipboard = navigator.clipboard?.writeText(text);
-  window.open(PARTICLE_VIEWER_URL, '_blank', 'noopener');
-  try {
-    if (!clipboard) throw new Error('Clipboard unavailable');
-    await clipboard;
-    showNotice('结果已复制，请粘贴到 ParticleViewer 的指令编辑器。');
-  } catch {
-    showNotice('结果过长，请下载文件并导入 ParticleViewer。');
-  }
-});
+  window.open(url, '_blank', 'noopener');
+}
+
+viewerBtn.addEventListener('click', () => openParticleViewer('preview'));
+viewerEditorBtn.addEventListener('click', () => openParticleViewer('editor'));
 
 downloadBtn.addEventListener('click', () => {
   const outcome = currentOutcome();
@@ -543,7 +554,9 @@ downloadBtn.addEventListener('click', () => {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
-  anchor.download = 'cb2pdraw-output.mcfunction';
+  anchor.download = importedFileName
+    ? `${importedFileName.replace(IMPORT_FILE_EXTENSION, '')}-pdraw.mcfunction`
+    : 'cb2pdraw-output.mcfunction';
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();

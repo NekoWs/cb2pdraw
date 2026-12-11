@@ -5,12 +5,14 @@
  * The src/web/lib modules are importable here because they never touch
  * document/window; the DOM wiring itself lives in src/web/main.ts.
  */
+import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 
 import { PRESETS } from '../src/web/lib/presets.js';
 import { isCommentLine, stripCommentLines, toSingleLine } from '../src/web/lib/format.js';
 import { highlightLine } from '../src/web/lib/highlight.js';
 import { compile, DEFAULT_SEED } from '../src/web/lib/compile.js';
+import { buildParticleViewerUrl } from '../src/web/lib/viewer-link.js';
 import {
   badgeLabels,
   commandCountLabel,
@@ -22,6 +24,14 @@ import {
 } from '../src/web/lib/shell.js';
 
 const opts = { mode: 'faithful' as const, seed: DEFAULT_SEED, format: 'A' as const };
+
+describe('ParticleViewer link size', () => {
+  it('rejects a URL that would be blocked by browser navigation despite fitting the payload format', () => {
+    const text = createHash('shake256', { outputLength: 2 * 1024 * 1024 })
+      .update('cb2pdraw share fixture').digest('base64');
+    expect(() => buildParticleViewerUrl(`# ${text}`, 'preview')).toThrow('Share URL is too long');
+  });
+});
 
 describe('format: Mode B single-line flattening', () => {
   it('strips an optional slash from Java function commands', () => {
