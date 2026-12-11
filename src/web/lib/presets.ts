@@ -2,9 +2,7 @@
  * Preset command sources for the web workbench.
  *
  * Every preset is plain legacy MOD input (`/particleex`, `/particlex`) that the
- * core transpiler accepts. Preset lines are taken from shapes that already pass
- * the ParticleViewer headless-validation gate (fixtures/sample.mcfunction and
- * probes/*.mcfunction), so every preset compiles with 0 errors.
+ * core transpiler accepts. ParticleViewer validates the compiled presets.
  *
  * Pure module — no DOM, no Node APIs (importable from Vitest).
  */

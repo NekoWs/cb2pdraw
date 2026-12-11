@@ -5,4 +5,5 @@ coverage/
 *.log
 .tmp/
 temp
+/probes/
 .idea/

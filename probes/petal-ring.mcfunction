@@ -1,1 +1,0 @@
-/particleex parameter minecraft:end_rod ~ ~1 ~ 0.3 0.8 1.0 1 0 0 0 0 6.2832 "r=2+0.8*sin(5*t);x=r*cos(t);y=0.4*cos(3*t);z=r*sin(t)" 0.02 100

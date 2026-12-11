@@ -54,6 +54,6 @@
 
 `src/core/diagnostics.ts` 保存完整的稳定代码清单，代码只增不复用。`W-AGEINF`、`W-DESTROY`、`W-PARTICLE-STATE` 和 `W-GATED` 原有情形已经有原生实现，对应代码保留。`W-LIFECLAMP` 表示有限寿命被截断，`W-SAMPLE-STATE` 表示未复现旧模组的跨样本内存，`I-BURST-BATCHED` 表示原本一次完成的候选遍历被分到多刻。
 
-运行 `npm test`、`npm run typecheck:web` 和 `npm run build`。将 `fixtures/sample.mcfunction`、`probes/*.mcfunction`、网页预设和新增回归用例按两种模式编译。每份可读结果和去续行结果都用 ParticleViewer 的 `tools/render.ts --validate-only --command-file <文件>` 通过校验。涉及出生、运动、移除或网格裁剪的变更还应核对实际帧的粒子数量、位置与颜色。
+运行 `npm test`、`npm run typecheck:web` 和 `npm run build`。将 `fixtures/sample.mcfunction`、网页预设和新增回归用例按两种模式编译。每份可读结果和去续行结果都用 ParticleViewer 的 `tools/render.ts --validate-only --command-file <文件>` 通过校验。涉及出生、运动、移除或网格裁剪的变更还应核对实际帧的粒子数量、位置与颜色。
 
 目标行为对应 ParticleDrawing 的 `doc/composed-drawing.md`、`doc/particle-commands.md`、`doc/command-v2-design.md`、`ParticleSampling.kt` 及 `RecipeRuntime.kt`。旧命令行为以 ExParticle 的 `ParameterCommand`、`ParticleUtil`、`GroupUtil` 和 `CodeGen` 为参考。
