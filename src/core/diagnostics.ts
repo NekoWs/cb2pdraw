@@ -15,7 +15,7 @@ export interface Diagnostic {
 }
 
 export interface TranspileOptions {
-  /** Default 'faithful'. 'optimized' enables exact grid-layer and surface pruning. */
+  /** Default 'faithful'. 'optimized' also enables static compose curves and exact grid pruning. */
   mode?: 'faithful' | 'optimized';
   /** Seed for deterministic random() translation. Default 20240613. */
   seed?: number;

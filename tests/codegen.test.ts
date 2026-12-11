@@ -4,8 +4,8 @@ import { toSingleLine } from '../src/web/lib/format.js';
 
 const normal = (tail = '5 10', speed = '0 0 0', spread = '0 0 0', color = '1 1 1 1') =>
   `/particleex normal flame ~ ~1 ~ ${color} ${speed} ${spread} ${tail}`;
-const parameter = (family: string, expr: string, tail = '0.25 20', range = '0 1') =>
-  `/particleex ${family} flame 0 0 0 1 1 1 1 0 0 0 ${range} '${expr}' ${tail}`;
+const parameter = (family: string, expr: string, tail = '0.25 20', range = '0 1', speed = '0 0 0') =>
+  `/particleex ${family} flame 0 0 0 1 1 1 1 ${speed} ${range} '${expr}' ${tail}`;
 const conditional = (predicate: string, tail = '1 20', speed = '0 0 0', range = '2 2 2') =>
   `/particleex conditional flame ~ ~1 ~ 1 1 1 1 ${speed} ${range} '${predicate}' ${tail}`;
 const target = (source: string, mode: 'faithful' | 'optimized' = 'faithful') =>
@@ -158,6 +158,57 @@ describe('parameter lowering', () => {
     const source = parameter('parameter', 'x=t', tail, range);
     expect(target(source)).toBe('');
     expect(codes(source)).toContain(diagnostic);
+  });
+});
+
+describe('optimized parameter curves', () => {
+  it('keeps discrete t, normalized u and shared position calculations in native compose', () => {
+    const line = parameter('parameter', 'r=2+sin(t);x=r*cos(t);y=u;z=r*sin(t)', '0.25 20', '-2 -0.9')
+      .replace('0 0 0 1 1 1 1 ', '~ ~1 ~ 0.25 0.5 1 0.75 ');
+    const command = target(line, 'optimized');
+    expect(command).toContain('pdraw particle compose cb_parameter_1 at ~ ~1 ~');
+    expect(command).toMatch(/let (cb_tmp_r_\d+) = \(2 \+ sin\(\(-2 \+ 0\.25 \* sample\.index\)\)\);/);
+    expect(command).toMatch(/draw curve vec3\(.*cb_tmp_r_\d+.*sample\.u.*cb_tmp_r_\d+.*\) render points samples 5/);
+    expect(command).toContain('look { texture particle:minecraft:flame; color = rgb(0.25, 0.5, 1); alpha = 0.75; glow none } life 20');
+    expect(target(line)).toContain('sample range -2 -0.9 0.25');
+  });
+
+  it('inlines the polar t and zero aliases', () => {
+    const line = parameter('polarparameter', 'dis=2;azimuth=t;s1=azimuth;s2=0', '1 20', '0 2');
+    const command = target(line, 'optimized');
+    expect(command).toContain('draw curve vec3(2 * cos(sample.index), 0, 2 * sin(sample.index)) render points samples 3');
+    expect(command).not.toMatch(/\blet\b|cb_tmp/);
+  });
+
+  it('uses the correct coordinates for a singleton and the correct count after clipping', () => {
+    const singleton = parameter('parameter', 'x=t;y=u;z=n', '2 20', '-0.3 1');
+    expect(target(singleton, 'optimized')).toContain('draw curve vec3(-0.3, 0, sample.count) render points samples 1');
+    const clipped = parameter('parameter', 'x=t;y=u', '1 20', '0 1500000');
+    expect(target(clipped, 'optimized')).toContain('draw curve vec3(sample.index, sample.u, 0) render points samples 1048576');
+    expect(transpileDetailed(clipped, { mode: 'optimized' }).diagnostics.map(({ code }) => code)).toContain(DIAG.COUNTCLAMP);
+  });
+
+  it('inlines t even when a clipped range falls back to count sampling', () => {
+    const line = parameter('polarparameter', 'dis=2;s1=t;s2=0', '1e-10 20', '10000000000000000 10000000000000002');
+    expect(target(line)).toContain('sample count 1048576');
+    const command = target(line, 'optimized');
+    expect(command).toContain('draw curve vec3(2 * cos((10000000000000000 + 1e-10 * sample.index)), 0,');
+    expect(command).toContain('render points samples 1048576');
+    expect(command).not.toMatch(/\blet\b|cb_tmp/);
+  });
+
+  it.each([
+    parameter('parameter', 'x=t', '0.25 20', '0 1', '0 0.1 0'),
+    parameter('polarparameter', 'dis=t', "0.25 20 'vy=t'"),
+    parameter('parameter', 'x=t', "0.25 20 null 1 'trail'"),
+    parameter('parameter', 'x=t', '0.25 -1'),
+    parameter('tickparameter', 'x=t', '0.25 2 20'),
+    parameter('rgbaparameter', 'x=t;alpha=t'),
+    parameter('parameter', 'a=time;x=a'),
+    parameter('parameter', 'x=x+1'),
+  ])('uses the existing emitter for %s', (line) => {
+    expect(target(line, 'optimized')).toBe(target(line));
+    expect(target(line, 'optimized')).toContain('pdraw particle emitter');
   });
 });
 

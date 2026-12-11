@@ -12,7 +12,7 @@ export type CompileMode = 'faithful' | 'optimized';
 export type OutputFormat = 'A' | 'B';
 
 export interface CompileOptions {
-  /** 'optimized' enables exact grid-layer and surface pruning. */
+  /** 'optimized' enables static compose curves and exact grid pruning. */
   mode: CompileMode;
   /** Deterministic seed for random(). */
   seed: number;

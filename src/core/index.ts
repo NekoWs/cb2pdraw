@@ -42,7 +42,7 @@ export function transpileDetailed(
       code: DIAG.OPTIMIZED_MODE,
       severity: 'info',
       message:
-        "mode 'optimized': exact grid-layer and surface pruning enabled",
+        "mode 'optimized': static compose curves and exact grid pruning enabled",
     });
   }
 

@@ -25,6 +25,7 @@ import type { ConditionalUnit, NormalUnit, ParsedUnit, ParameterUnit, SpawnCommo
 const MAX_RATE = 1_048_576;
 const MAX_SAMPLES = 2_147_483_647;
 const MAX_LIFE = 1_000_000;
+const MAX_FORMULA_LENGTH = 2048;
 const AXES = ['x', 'y', 'z'] as const;
 const CHANNELS = new Map([['cr', 'r'], ['cg', 'g'], ['cb', 'b'], ['alpha', 'a']]);
 const ZERO: [number, number, number] = [0, 0, 0];
@@ -373,6 +374,20 @@ function block(name: string, fields: Iterable<readonly [string, string]>): strin
   return `${name} { ${[...fields].map(([target, value]) => `${target} = ${value}`).join('; ')} }`;
 }
 
+function staticCompose(unit: SpawnCommon, lower: Lowering, name: string, draw: string, lets: string[] = []): UnitEmit {
+  const [r, g, b, a] = (unit.color ?? WHITE).map((value) => colorValue(fmt(value)));
+  const texture = lower.texture(unit);
+  const life = lower.lifetime(unit.age);
+  return emitted(continuation([
+    `pdraw particle compose ${name} at ${unit.posTokens.join(' ')} {`,
+    ...lets.map((statement) => `  ${statement}`),
+    `  ${draw}`,
+    `  look { texture ${texture}; color = rgb(${r}, ${g}, ${b}); alpha = ${a}; glow none }`,
+    ...(life === undefined ? [] : [`  life ${life}`]),
+    '}',
+  ]));
+}
+
 function flat(unit: SpawnCommon, lower: Lowering, plan: Emitter): UnitEmit {
   const { spawn, filter, candidates, normalizeU } = plan;
   const groups = plan.groups ?? groupNames(unit.group, lower);
@@ -435,6 +450,45 @@ function normal(unit: NormalUnit, lower: Lowering): UnitEmit {
   return flat(unit, lower, { name: `cb_normal_${lower.line}`, sample: `sample count ${count}`, candidates: count, spawn });
 }
 
+function parameterCompose(
+  unit: ParameterUnit, lower: Lowering, name: string, count: number,
+  spawn: ReadonlyMap<string, string>, sampleTime: string, normalizeU: string | undefined,
+): UnitEmit | undefined {
+  const position = AXES.map((axis) => spawn.get(`pos.${axis}`) ?? '0');
+  const live = liveDefinitions(position, lower.lets);
+  const definitions = [...lower.lets].filter(([target]) => live.has(target));
+  const runtimeRead = /\b(?:time|particle|pos|color|initial)\b(?!\s*\()/;
+  if ([...position, ...definitions.map(([, source]) => source)].some((source) => runtimeRead.test(source))) return;
+
+  // A range emitter uses sample.u for t. A compose curve uses it for progress.
+  const aliases = new Map<string, string>();
+  if (normalizeU !== undefined) {
+    const offset = unit.step === 1 ? 'sample.index' : `${fmt(unit.step)} * sample.index`;
+    const time = unit.begin === 0 ? offset : `${fmt(unit.begin)} + ${offset}`;
+    aliases.set('sample.u', count === 1 ? fmt(unit.begin) : time === 'sample.index' ? time : `(${time})`);
+    if (count > 1) aliases.set(normalizeU, 'sample.u');
+  }
+  const rewrite = (source: string) => source.replace(
+    /\(sample\.index \/ \d+\)|\b(?:sample\.u|cb_tmp_\w+)\b/g,
+    (ref) => aliases.get(ref) ?? ref,
+  );
+
+  const lets: string[] = [];
+  for (const [target, source] of definitions) {
+    const value = rewrite(source);
+    if (source === sampleTime || source === normalizeU ||
+        /^sample\.(?:index|count|u)$/.test(source) || CONSTANTS.has(source)) {
+      aliases.set(target, value);
+      continue;
+    }
+    if (value.length > MAX_FORMULA_LENGTH) return;
+    lets.push(`let ${target} = ${value};`);
+  }
+  const curve = `vec3(${position.map(rewrite).join(', ')})`;
+  if (curve.length > MAX_FORMULA_LENGTH) return;
+  return staticCompose(unit, lower, name, `draw curve ${curve} render points samples ${count}`, lets);
+}
+
 function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
   if (unit.step <= 0) return skip(unit, lower, DIAG.NSTEP, `step ${unit.step} must be positive`);
   if (unit.end < unit.begin) return skip(unit, lower, DIAG.REVERSE, `end ${unit.end} is below begin ${unit.begin}`);
@@ -447,13 +501,14 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
   const sample = isRange
     ? `sample range ${fmt(unit.begin)} ${fmt(end)} ${fmt(unit.step)}`
     : `sample count ${count}`;
+  const sampleTime = isRange ? 'sample.u' : `(${fmt(unit.begin)} + ${fmt(unit.step)} * sample.index)`;
   const normalizeU = isRange ? count === 1 ? '0' : `(sample.index / ${count - 1})` : undefined;
 
   const rgba = unit.family.startsWith('rgba');
   const polar = unit.family.includes('polar');
   const color = rgba ? WHITE : unit.color ?? WHITE;
   const reads = initialReads(unit, color);
-  reads.set('t', isRange ? 'sample.u' : `(${fmt(unit.begin)} + ${fmt(unit.step)} * sample.index)`);
+  reads.set('t', sampleTime);
   if (normalizeU !== undefined) reads.set('u', normalizeU);
   const spawn = new Map<string, string>();
   const positions = polar ? POLAR : CARTESIAN;
@@ -523,13 +578,21 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
     }
   } else addHeaderColor(spawn, color);
 
+  const name = `cb_${unit.family}_${lower.line}`;
+  if (lower.options.mode === 'optimized' && !unit.tick && !rgba && !unit.expression &&
+      (unit.speed ?? ZERO).every((v) => v === 0) && unit.group === undefined && (unit.age ?? 0) >= 0 &&
+      !lower.once.has(DIAG.SAMPLE_STATE)) {
+    const composed = parameterCompose(unit, lower, name, count, spawn, sampleTime, normalizeU);
+    if (composed !== undefined) return composed;
+  }
+
   let rate: number | undefined;
   if (unit.tick) {
     const maximum = Math.min(lower.options.maxEmissionRate, MAX_RATE);
     rate = Math.min(maximum, Math.max(1, unit.cpt));
     if (rate !== unit.cpt) lower.note(DIAG.COUNTCLAMP, `cpt=${unit.cpt} clamped to ${rate}`, 'warning', DIAG.COUNTCLAMP + '|rate');
   }
-  return flat(unit, lower, { name: `cb_${unit.family}_${lower.line}`, sample, candidates: count, rate, spawn, normalizeU });
+  return flat(unit, lower, { name, sample, candidates: count, rate, spawn, normalizeU });
 }
 
 interface GridAxis {
@@ -676,16 +739,8 @@ function conditional(unit: ConditionalUnit, lower: Lowering): UnitEmit {
     if (raw === undefined && pred.length > 0) return skip(unit, lower, DIAG.EXPR_PARSE, 'predicate does not yield a scalar result');
     const filter = raw === undefined ? undefined : composePredicate(raw, lower.lets);
     if (raw === undefined || filter !== undefined) {
-      const [r, g, b, a] = (unit.color ?? WHITE).map((value) => colorValue(fmt(value)));
-      const texture = lower.texture(unit);
-      const life = lower.lifetime(unit.age);
-      return emitted(continuation([
-        `pdraw particle compose ${name} at ${unit.posTokens.join(' ')} {`,
-        `  draw ${gridTokens(axes, unit.step)}${filter === undefined ? '' : ` where (${filter})`} render points`,
-        `  look { texture ${texture}; color = rgb(${r}, ${g}, ${b}); alpha = ${a}; glow none }`,
-        ...(life === undefined ? [] : [`  life ${life}`]),
-        '}',
-      ]));
+      const where = filter === undefined ? '' : ` where (${filter})`;
+      return staticCompose(unit, lower, name, `draw ${gridTokens(axes, unit.step)}${where} render points`);
     }
   }
 

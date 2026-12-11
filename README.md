@@ -67,7 +67,7 @@ cb2pdraw <input.mcfunction> [options]
 cb2pdraw - [options]        (read script from stdin)
 
   -o, --out <file>   write output to <file> (default: stdout)
-  --mode <mode>      'faithful' (default) or 'optimized' (exact grid and surface pruning)
+  --mode <mode>      'faithful' (default) or 'optimized' (compose curves and exact grid pruning)
   --seed <n>         deterministic seed for random() (default 20240613)
   --json             print TranspileResult JSON instead of mcfunction text
   -h, --help         show this help
@@ -106,10 +106,12 @@ particle state and removal. Tick parameters emit each sample once at the
 requested pace. Dynamic RGBA keeps the original channel precision. Legacy
 group labels and unconditional group removal use native emitter groups.
 
-Optimized mode can remove empty grid layers or reduce a thin curved surface
-to one candidate per column. It reconstructs the original discrete birth
-height and keeps the original filter. Expressions that depend on sample
-identity or random values keep the original grid.
+Optimized mode emits native `compose` curves for eligible static `parameter`
+and `polarparameter` commands, preserving the original parameter samples. It
+can also remove empty grid layers or reduce a thin curved surface to one
+candidate per column, preserving the original discrete birth height and
+filter. Grid expressions that depend on sample identity or random values
+keep the original grid.
 
 Pure logic (formatting, highlighting, presets, compile wrapper) lives in
 `src/web/lib/` and is covered by `tests/web.test.ts` without a DOM.
