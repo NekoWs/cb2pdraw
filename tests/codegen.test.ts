@@ -176,8 +176,30 @@ describe('optimized parameter curves', () => {
   it('inlines the polar t and zero aliases', () => {
     const line = parameter('polarparameter', 'dis=2;azimuth=t;s1=azimuth;s2=0', '1 20', '0 2');
     const command = target(line, 'optimized');
-    expect(command).toContain('draw curve vec3(2 * cos(sample.index), 0, 2 * sin(sample.index)) render points samples 3');
+    expect(command).toContain('draw curve polar(2, sample.index) render points samples 3');
     expect(command).not.toMatch(/\blet\b|cb_tmp/);
+  });
+
+  it.each(['', ';s2=-0', ';level=3-3;s2=level', ';(level,s2)=(3-3,0);(s2,level)=(level,1)'])(
+    'uses polar for a default or constant zero elevation with %s', (suffix) => {
+      const command = target(parameter('polarparameter', `dis=2;s1=i${suffix}`), 'optimized');
+      expect(command).toContain('draw curve polar(2, sample.index) render points samples 5');
+      expect(command).not.toMatch(/\blet\b|cb_tmp/);
+    },
+  );
+
+  it('uses spherical with the native argument order for a varying or nonzero elevation', () => {
+    const line = parameter('polarparameter', 'dis=2;s1=t;s2=0.5', '1 20', '0 2');
+    const constant = target(line, 'optimized');
+    expect(constant).toContain('draw curve spherical(2, sample.index, 0.5) render points samples 3');
+    const varying = target(line.replace('s2=0.5', 's2=u'), 'optimized');
+    expect(varying).toContain('draw curve spherical(2, sample.index, sample.u) render points samples 3');
+  });
+
+  it('keeps a zero-distance curve at the origin even when its ignored angles are nonfinite', () => {
+    const line = parameter('polarparameter', 'dis=0;s1=sqrt(-1);s2=1/0');
+    expect(target(line, 'optimized')).toContain('draw curve spherical(0, 0, 0) render points samples 5');
+    expect(target(line, 'optimized')).not.toMatch(/\blet\b|cb_tmp/);
   });
 
   it('uses the correct coordinates for a singleton and the correct count after clipping', () => {
@@ -192,7 +214,7 @@ describe('optimized parameter curves', () => {
     const line = parameter('polarparameter', 'dis=2;s1=t;s2=0', '1e-10 20', '10000000000000000 10000000000000002');
     expect(target(line)).toContain('sample count 1048576');
     const command = target(line, 'optimized');
-    expect(command).toContain('draw curve vec3(2 * cos((10000000000000000 + 1e-10 * sample.index)), 0,');
+    expect(command).toContain('draw curve polar(2, (10000000000000000 + 1e-10 * sample.index))');
     expect(command).toContain('render points samples 1048576');
     expect(command).not.toMatch(/\blet\b|cb_tmp/);
   });

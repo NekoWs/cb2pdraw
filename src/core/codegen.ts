@@ -145,12 +145,16 @@ class Lowering {
     reads: ReadonlyMap<string, string>,
     motion = false,
   ): string[] {
+    return this.assignmentValues(stmt).map((expr) => this.formula(expr, reads, motion));
+  }
+
+  assignmentValues(stmt: Extract<Program[number], { k: 'assign' }>): Expr[] {
     const { values, notes } = flattenValues(stmt.values, stmt.targets.length);
     for (const note of notes) {
       if (note.startsWith('tuple arity mismatch')) this.note(DIAG.TUPLE_ARITY, note);
       else this.note(DIAG.BROADCAST, note, 'info');
     }
-    return values.map((expr) => this.formula(expr, reads, motion));
+    return values;
   }
 
   texture(unit: SpawnCommon): string {
@@ -452,13 +456,12 @@ function normal(unit: NormalUnit, lower: Lowering): UnitEmit {
 
 function parameterCompose(
   unit: ParameterUnit, lower: Lowering, name: string, count: number,
-  spawn: ReadonlyMap<string, string>, sampleTime: string, normalizeU: string | undefined,
+  position: string, sampleTime: string, normalizeU: string | undefined,
 ): UnitEmit | undefined {
-  const position = AXES.map((axis) => spawn.get(`pos.${axis}`) ?? '0');
-  const live = liveDefinitions(position, lower.lets);
+  const live = liveDefinitions([position], lower.lets);
   const definitions = [...lower.lets].filter(([target]) => live.has(target));
   const runtimeRead = /\b(?:time|particle|pos|color|initial)\b(?!\s*\()/;
-  if ([...position, ...definitions.map(([, source]) => source)].some((source) => runtimeRead.test(source))) return;
+  if ([position, ...definitions.map(([, source]) => source)].some((source) => runtimeRead.test(source))) return;
 
   // A range emitter uses sample.u for t. A compose curve uses it for progress.
   const aliases = new Map<string, string>();
@@ -484,7 +487,7 @@ function parameterCompose(
     if (value.length > MAX_FORMULA_LENGTH) return;
     lets.push(`let ${target} = ${value};`);
   }
-  const curve = `vec3(${position.map(rewrite).join(', ')})`;
+  const curve = rewrite(position);
   if (curve.length > MAX_FORMULA_LENGTH) return;
   return staticCompose(unit, lower, name, `draw curve ${curve} render points samples ${count}`, lets);
 }
@@ -506,10 +509,20 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
 
   const rgba = unit.family.startsWith('rgba');
   const polar = unit.family.includes('polar');
+  const canCompose = lower.options.mode === 'optimized' && !unit.tick && !rgba && !unit.expression &&
+    (unit.speed ?? ZERO).every((v) => v === 0) && unit.group === undefined && (unit.age ?? 0) >= 0;
   const color = rgba ? WHITE : unit.color ?? WHITE;
   const reads = initialReads(unit, color);
   reads.set('t', sampleTime);
   if (normalizeU !== undefined) reads.set('u', normalizeU);
+  const constants = canCompose && polar
+    ? new Map([...reads].map(([field, source]) => [field, Number(source)] as const))
+    : undefined;
+  constants?.set('n', count);
+  if (count === 1) {
+    constants?.set('i', 0);
+    constants?.set('t', unit.begin);
+  }
   const spawn = new Map<string, string>();
   const positions = polar ? POLAR : CARTESIAN;
   const writes = new Map<string, string>();
@@ -527,13 +540,20 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
         lower.formula(stmt.e, reads);
         continue;
       }
-      const values = lower.assignment(stmt, reads);
+      const expressions = lower.assignmentValues(stmt);
+      const values = expressions.map((expr) => lower.formula(expr, reads));
+      // Evaluate on the same snapshot as all right-hand sides of the assignment.
+      const known = constants && expressions.map((expr, index) => {
+        const numeric = Number(values[index]);
+        return Number.isFinite(numeric) ? numeric : evalConst(simplifyExpr(expr), constants) ?? NaN;
+      });
       stmt.targets.forEach((target, index) => {
         const rhs = values[index] ?? '0';
         if (target === 't') {
           lower.note(DIAG.RO_T, "write to read-only parameter 't' ignored");
           return;
         }
+        constants?.set(target, known?.[index] ?? NaN);
         if (COLOR_FIELDS.has(target) && !rgba) {
           lower.note(DIAG.RGBA_IGNORED, 'color writes in parameter expression ignored for non-rgba family (header color used)', 'info');
           reads.set(target, lower.bind(target, rhs));
@@ -555,14 +575,31 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
       ? 'no polar position field written by parameter expression; particles stay at emitter origin'
       : 'no position field written by parameter expression; particles stay at emitter origin', 'info');
   }
+  const distance = reads.get('dis')!;
+  const azimuth = reads.get('s1')!;
+  const elevation = reads.get('s2')!;
+  const name = `cb_${unit.family}_${lower.line}`;
+  if (canCompose && !lower.once.has(DIAG.SAMPLE_STATE)) {
+    let position: string;
+    if (polar) {
+      // The legacy zero-distance path skips the angles altogether.
+      const theta = distance === '0' ? '0' : azimuth;
+      const phi = distance === '0' ? '0' : elevation;
+      position = constants?.get('s2') === 0
+        ? `polar(${distance}, ${theta})`
+        : `spherical(${distance}, ${theta}, ${phi})`;
+    } else {
+      position = `vec3(${AXES.map((axis) => writes.get(axis) ?? '0').join(', ')})`;
+    }
+    const composed = parameterCompose(unit, lower, name, count, position, sampleTime, normalizeU);
+    if (composed !== undefined) return composed;
+  }
+
   if (polar) {
-    const d = reads.get('dis')!;
-    const azimuth = reads.get('s1')!;
-    const elevation = reads.get('s2')!;
-    if (d !== '0') {
-      const planar = elevation === '0' ? d : `(${d} * cos(${elevation}))`;
+    if (distance !== '0') {
+      const planar = elevation === '0' ? distance : `(${distance} * cos(${elevation}))`;
       spawn.set('pos.x', azimuth === '0' ? planar : `${planar} * cos(${azimuth})`);
-      if (elevation !== '0') spawn.set('pos.y', `${d} * sin(${elevation})`);
+      if (elevation !== '0') spawn.set('pos.y', `${distance} * sin(${elevation})`);
       if (azimuth !== '0') spawn.set('pos.z', `${planar} * sin(${azimuth})`);
     }
   } else {
@@ -577,14 +614,6 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
       if (value !== undefined) spawn.set(`color.${member}`, colorValue(value));
     }
   } else addHeaderColor(spawn, color);
-
-  const name = `cb_${unit.family}_${lower.line}`;
-  if (lower.options.mode === 'optimized' && !unit.tick && !rgba && !unit.expression &&
-      (unit.speed ?? ZERO).every((v) => v === 0) && unit.group === undefined && (unit.age ?? 0) >= 0 &&
-      !lower.once.has(DIAG.SAMPLE_STATE)) {
-    const composed = parameterCompose(unit, lower, name, count, spawn, sampleTime, normalizeU);
-    if (composed !== undefined) return composed;
-  }
 
   let rate: number | undefined;
   if (unit.tick) {
