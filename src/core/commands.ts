@@ -143,6 +143,7 @@ export interface ArgToken {
  */
 export function lexArgs(src: string): ArgToken[] {
   const tokens: ArgToken[] = [];
+  const unquoted = /[^\s"']+/y;
   let i = 0;
   while (i < src.length) {
     const ch = src[i]!;
@@ -153,27 +154,35 @@ export function lexArgs(src: string): ArgToken[] {
     if (ch === '"' || ch === '\'') {
       const quote = ch;
       i++;
+      const end = src.indexOf(quote, i);
+      if (end === -1) throw new SyntaxError(`unterminated ${quote} string`);
+      const literal = src.slice(i, end);
+      if (quote === '\'' || !literal.includes('\\')) {
+        tokens.push({ text: literal, quoted: true });
+        i = end + 1;
+        continue;
+      }
+      let start = i;
       let text = '';
       while (i < src.length && src[i] !== quote) {
         if (quote === '"' && src[i] === '\\' && i + 1 < src.length) {
           const nxt = src[i + 1]!;
-          text += nxt === 'n' ? '\n' : nxt === 't' ? '\t' : nxt;
+          text += src.slice(start, i) + (nxt === 'n' ? '\n' : nxt === 't' ? '\t' : nxt);
           i += 2;
+          start = i;
         } else {
-          text += src[i];
           i++;
         }
       }
       if (i === src.length) throw new SyntaxError(`unterminated ${quote} string`);
+      text += src.slice(start, i);
       i++; // closing quote
       tokens.push({ text, quoted: true });
       continue;
     }
-    let text = '';
-    while (i < src.length && !/\s/.test(src[i]!) && src[i] !== '"' && src[i] !== '\'') {
-      text += src[i];
-      i++;
-    }
+    unquoted.lastIndex = i;
+    const text = unquoted.exec(src)![0];
+    i = unquoted.lastIndex;
     tokens.push({ text, quoted: false });
   }
   return tokens;

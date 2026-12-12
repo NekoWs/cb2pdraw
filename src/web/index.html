@@ -3,125 +3,143 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <meta name="theme-color" content="#111216" />
+  <meta name="theme-color" content="#101216" />
   <link rel="icon" href="./favicon.ico?v=pixel" sizes="any" />
   <link rel="icon" type="image/png" href="./favicon-32x32.png?v=pixel" sizes="32x32" />
   <link rel="apple-touch-icon" href="./apple-touch-icon.png?v=pixel" sizes="180x180" />
-  <meta name="description" content="把遗留 MOD 粒子指令（/particleex、/particlex）实时转译为 ParticleDrawing /pdraw 指令，支持忠实与优化两种编译模式。" />
-  <title>cb2pdraw · MOD 粒子指令转译器</title>
+  <meta name="description" content="在本地将 /particleex、/particlex 指令转译为 ParticleDrawing /pdraw 指令，支持实时编译、预览与下载。" />
+  <title>cb2pdraw · 粒子指令转译器</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-mark" src="./brand-logo.png?no-inline" alt="" width="38" height="38" />
+      <img src="./brand-logo.png?no-inline" alt="" width="36" height="36" />
       <h1>cb2pdraw</h1>
-      <div class="brand-divider" aria-hidden="true"></div>
-      <p class="brand-context">MOD 粒子指令转译器</p>
+      <span>粒子指令转译器</span>
     </div>
-  </header>
-  <div class="toolbar" role="group" aria-label="编译控制">
-      <div class="field">
-        <label class="field-label" for="mode-select">模式</label>
-        <select id="mode-select" title="优化模式生成静态 compose 曲线，并在保留原有格点位置的前提下裁剪空网格">
-          <option value="faithful" selected>忠实模式</option>
-          <option value="optimized">优化模式</option>
-        </select>
+    <div class="settings">
+      <div class="segmented" id="mode-toggle" role="group" aria-label="编译模式">
+        <button type="button" data-mode="faithful" aria-pressed="false" title="保留原采样网格和发射器">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5zM3 12l9 5 9-5M3 16l9 5 9-5"/></svg>忠实模式
+        </button>
+        <button type="button" data-mode="optimized" aria-pressed="true" title="精简公式，优化静态曲线并裁剪空网格">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 2 4 14h7l-1 8 10-12h-7z"/></svg>优化模式
+        </button>
       </div>
-
-      <div class="field field-format" role="group" aria-label="输出格式">
-        <span class="field-label">格式</span>
-        <div class="segmented" id="format-toggle">
-          <button type="button" data-format="A" class="active" aria-pressed="true">多行</button>
-          <button type="button" data-format="B" aria-pressed="false">单行</button>
-        </div>
-      </div>
-
-      <div class="field field-presets">
-        <span class="field-label">示例</span>
-        <div class="preset-row" id="preset-row"></div>
-      </div>
-
       <div class="seed-control" id="seed-control">
-        <button type="button" id="seed-btn" class="seed-trigger" aria-haspopup="dialog" aria-expanded="false" aria-controls="seed-popover"
-          title="设置 random() 的随机种子">
-          <span class="seed-trigger-label">随机种子</span>
-          <span class="seed-value" id="seed-value">20240613</span>
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6" /></svg>
+        <button type="button" id="seed-btn" aria-haspopup="dialog" aria-expanded="false" aria-controls="seed-popover" title="设置 random() 的随机种子">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="4"/><path stroke-width="3" d="M8 8h.01M16 16h.01M12 12h.01"/></svg>
+          <span class="seed-label">随机种子</span>
+          <span id="seed-value">20240613</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
         </button>
         <div class="popover" id="seed-popover" role="dialog" aria-label="随机种子" hidden>
-          <div class="popover-title">随机种子</div>
-          <label class="popover-label" for="seed-input">整数</label>
+          <label for="seed-input">随机种子</label>
           <input id="seed-input" type="text" inputmode="numeric" value="20240613" aria-describedby="seed-hint seed-error" />
-          <p class="popover-hint" id="seed-hint">相同的种子和输入会生成相同的随机序列。</p>
-          <p class="popover-hint field-error" id="seed-error" hidden>请输入 −9007199254740991 至 9007199254740991 之间的整数。</p>
-          <div class="popover-actions">
-            <button type="button" id="seed-reset" class="btn btn-ghost">恢复默认</button>
-            <button type="button" id="seed-apply" class="btn btn-accent">应用</button>
+          <p id="seed-hint">输入和种子相同时，随机序列保持一致。</p>
+          <p id="seed-error" hidden>请输入 −9007199254740991 至 9007199254740991 之间的整数。</p>
+          <div class="actions">
+            <button type="button" id="seed-reset">恢复默认</button>
+            <button type="button" id="seed-apply" class="primary">应用</button>
           </div>
         </div>
       </div>
-  </div>
-
+    </div>
+    <a class="github" href="https://github.com/NekoWs/cb2pdraw" target="_blank" rel="noopener" aria-label="在 GitHub 查看源码" title="在 GitHub 查看源码">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 22v-3c-4 1.2-4.5-2-6-2.5M15 22v-4c0-1-.2-1.6-.7-2 3.6-.4 6.7-1.8 6.7-6.5 0-1.5-.5-2.8-1.5-3.8.2-1 .2-2.1-.3-3.5-1.7-.1-3.5 1-4.4 1.6a15 15 0 0 0-5.6 0C8.3 3.2 6.5 2.1 4.8 2.2c-.5 1.4-.5 2.5-.3 3.5A5.3 5.3 0 0 0 3 9.5c0 4.7 3.1 6.1 6.7 6.5-.5.4-.7 1-.7 2v4"/></svg>
+    </a>
+  </header>
   <main class="workspace">
-    <section class="panel input-panel" aria-label="源码输入">
+    <section class="panel source" aria-labelledby="source-title">
       <div class="panel-head">
-        <h2>源码 <span class="panel-sub">MOD 指令 · /particleex /particlex</span></h2>
-        <div class="panel-actions">
-          <button type="button" id="import-btn" class="btn" title="导入 .mcfunction / .txt 文件（也可以直接拖拽到编辑区）">导入文件…</button>
-          <button type="button" id="clear-btn" class="btn" title="清空输入框">清空</button>
+        <h2 id="source-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 6-6 6 6 6M17 6l6 6-6 6M14 3l-4 18"/></svg>源指令</h2>
+        <span class="syntax">/particleex · /particlex</span>
+        <div class="actions">
+          <button type="button" id="import-btn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 18V5a1 1 0 0 1 1-1h6l2 3h8a1 1 0 0 1 1 1v3M3 19l3-8h16l-3 8a1.5 1.5 0 0 1-1.5 1H4a1 1 0 0 1-1-1Z"/></svg>导入文件</button>
+          <button type="button" id="clear-btn" class="icon" title="清空输入" aria-label="清空输入" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7M14 10v7"/></svg></button>
         </div>
       </div>
-      <div class="editor-shell" id="editor-shell">
+      <div class="editor-shell empty" id="editor-shell">
         <div class="gutter" id="gutter" aria-hidden="true"></div>
-        <textarea id="input" aria-label="MOD 粒子指令源码" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="soft"
-          placeholder="拖入 .mcfunction 或 .txt 文件，也可以粘贴 MOD 指令…&#10;/particleex normal flame 0 5 0 1 1 1 1 0 0 0 0.2 0.2 0.2 30 40"></textarea>
-        <div class="drop-veil" id="drop-veil" hidden>松开以导入 .mcfunction 或 .txt</div>
+        <textarea id="input" aria-label="MOD 粒子指令源码" aria-describedby="source-hint" spellcheck="false" autocomplete="off" autocapitalize="off" wrap="soft"></textarea>
+        <div class="empty-state" id="source-hint">
+          <svg class="art" viewBox="0 0 112 84" aria-hidden="true">
+            <g fill="currentColor" stroke="none"><path opacity=".45" d="M12 39h3v3h-3zM30 10h4v4h-4zM89 23h4v4h-4zM77 70h3v3h-3zM100 43h2v2h-2z"/><path d="M16 56h5v5h-5zM80 8h3v3h-3zM97 56h4v4h-4z"/></g>
+            <path fill="currentColor" fill-opacity=".09" d="M33 18h26l14 14v33H33z"/>
+            <path fill="#242226" d="M40 12h24l14 14v36H40z"/><path d="M64 12v14h14M51 33l-4 4 4 4m14-8 4 4-4 4m-5-11-4 14M49 51h18"/>
+            <path opacity=".45" d="M28 29v41h32"/>
+          </svg>
+          <strong>粘贴指令或拖入文件</strong>
+          <span>支持 .mcfunction 和 .txt 文件</span>
+        </div>
+        <div class="drop-veil" id="drop-veil" hidden>松开以导入文件</div>
       </div>
       <div class="panel-foot">
+        <span class="filename" id="filename">未命名</span>
         <span id="line-counter">0 行</span>
-        <span id="command-counter">0 条命令</span>
+        <button type="button" class="subtle" id="wrap-btn" aria-pressed="true" title="切换源码和高亮结果的自动换行">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 11h14a4 4 0 1 1 0 8h-5m3-3-3 3 3 3M3 17h4"/></svg>自动换行
+        </button>
       </div>
       <input type="file" id="file-input" accept=".mcfunction,.txt" hidden />
     </section>
 
-    <section class="panel output-panel" aria-label="转译输出">
+    <section class="panel target" aria-labelledby="output-title">
       <div class="panel-head">
-        <h2>输出 <span class="panel-sub">/pdraw mcfunction</span></h2>
-        <div class="panel-actions">
-          <button type="button" id="copy-btn" class="btn btn-accent" title="把转译结果复制到剪贴板">复制结果</button>
-          <button type="button" id="viewer-btn" class="btn" title="在 ParticleViewer 中预览">预览 ↗</button>
-          <button type="button" id="viewer-editor-btn" class="btn" title="在 ParticleViewer 编辑器中打开">打开编辑器 ↗</button>
-          <button type="button" id="download-btn" class="btn" title="下载可用于数据包的单行 .mcfunction 文件">下载 .mcfunction</button>
+        <h2 id="output-title"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 3 7v10l9 5 9-5V7zM3 7l9 5 9-5M12 12v10"/></svg>转译结果</h2>
+        <span class="syntax">/pdraw</span>
+        <div class="actions">
+          <div class="segmented" id="format-toggle" role="group" aria-label="输出格式">
+            <button type="button" data-format="A" aria-pressed="true" title="保留注释和续行符">多行</button>
+            <button type="button" data-format="B" aria-pressed="false" title="每条命令一行，去除注释">单行</button>
+          </div>
+          <button type="button" id="copy-btn" title="复制当前格式的结果" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M15 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg><span>复制</span></button>
         </div>
       </div>
-      <div class="output-shell" id="output-shell">
+      <div class="editor-shell empty" id="output-shell">
         <div class="gutter" id="output-gutter" aria-hidden="true"></div>
-        <div class="output-scroll" id="output-scroll" tabindex="0" aria-label="转译输出">
-          <pre id="output"></pre>
+        <div class="output-scroll" id="output-scroll" tabindex="0" aria-label="转译输出"><pre id="output"></pre></div>
+        <div class="empty-state">
+          <svg class="art" viewBox="0 0 112 84" aria-hidden="true">
+            <path d="m56 11 26 15-26 15-26-15z" fill="currentColor" fill-opacity=".10"/>
+            <path d="M30 26v30l26 15V41M56 71l26-15V26" fill="currentColor" fill-opacity=".05" stroke-dasharray="2 4"/>
+            <path d="M30 39V26m26 31V41m26-6v-9M45 65l11 6 10-6"/>
+            <g fill="currentColor" stroke="none"><path d="M20 19h4v4h-4zM12 41h3v3h-3zM44 46h5v5h-5zM87 13h3v3h-3zM75 47h6v6h-6zM86 40h4v4h-4zM95 54h3v3h-3z"/><path opacity=".45" d="M24 47h5v5h-5zM35 56h3v3h-3zM62 53h4v4h-4zM72 35h3v3h-3zM92 28h5v5h-5zM76 61h3v3h-3z"/></g>
+          </svg>
+          <strong id="output-hint">等待输入</strong>
+          <span id="output-detail">编辑源指令后自动生成 /pdraw 命令</span>
         </div>
       </div>
-      <div class="panel-foot output-foot">
+      <div class="panel-foot">
         <span id="output-line-counter">0 行</span>
-        <span class="panel-sub">下载为数据包单行格式</span>
+        <span id="output-size"></span>
+        <div class="actions">
+          <button type="button" class="subtle" id="viewer-btn" title="在 ParticleViewer 中预览" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m7 4 13 8-13 8z"/></svg>预览</button>
+          <button type="button" id="viewer-editor-btn" class="subtle" title="在 ParticleViewer 编辑器中打开" disabled>打开编辑器<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 18 18 6M6 6h12v12"/></svg></button>
+          <button type="button" class="primary" id="download-btn" title="下载每条命令占一行的 .mcfunction 文件" disabled>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>下载<span class="ext">.mcfunction</span>
+          </button>
+        </div>
       </div>
     </section>
   </main>
 
-  <section class="drawer" id="drawer" aria-label="诊断">
+  <section class="drawer" aria-label="编译诊断">
     <div class="drawer-head">
-      <h2>诊断</h2>
-      <div class="badges" id="badges">
-        <span class="badge" id="badge-commands">0 条命令</span>
-        <span class="badge badge-error" id="badge-errors">0 个错误</span>
-        <span class="badge badge-warning" id="badge-warnings">0 个警告</span>
-        <span class="badge badge-pass standby" id="badge-pass" role="status">待机</span>
-      </div>
+      <button id="diag-toggle" type="button" aria-expanded="false" aria-controls="diag-list" class="subtle">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m4 6 6 6-6 6M12 18h8"/></svg>编译诊断
+        <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+      </button>
+      <span id="badge-errors" hidden></span>
+      <span id="badge-warnings">0 个警告</span>
+      <span id="badge-info">0 条信息</span>
+      <span id="elapsed"></span>
+      <span id="badge-pass" class="standby" role="status">等待输入</span>
     </div>
-    <ul class="diag-list" id="diag-list"></ul>
+    <ul class="diag-list" id="diag-list" hidden></ul>
   </section>
   <p class="notice" id="notice" role="status"></p>
-
   <script type="module" src="/main.ts"></script>
 </body>
 </html>

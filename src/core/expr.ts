@@ -177,7 +177,7 @@ class Parser {
     const names: string[] = [];
     if (this.peekIs('op', '(')) {
       this.pos++;
-      if (!this.peekIs('id')) throw new ExprParseError('expected identifier in tuple target');
+      if (!this.peekIs('id')) return null;
       while (true) {
         names.push(this.next().v);
         if (this.peekIs('op', ',')) {
@@ -186,13 +186,14 @@ class Parser {
         }
         break;
       }
-      this.expectOp(')');
+      if (!this.peekIs('op', ')')) return null;
+      this.pos++;
     } else {
       if (!this.peekIs('id')) return null;
       names.push(this.next().v);
       while (this.peekIs('op', ',')) {
         this.pos++;
-        if (!this.peekIs('id')) throw new ExprParseError('expected identifier after ","');
+        if (!this.peekIs('id')) return null;
         names.push(this.next().v);
       }
     }
@@ -231,23 +232,20 @@ class Parser {
     return c;
   }
 
-  private static readonly LEVELS: string[][] = [
-    ['||'],
-    ['&&'],
-    ['|'],
-    ['&'],
-    ['==', '!='],
-    ['<', '>', '<=', '>='],
-    ['+', '-'],
-    ['*', '/', '%'],
-  ];
+  private static readonly BINARY_PRECEDENCE = new Map([
+    ['||', 0], ['&&', 1], ['|', 2], ['&', 3], ['==', 4], ['!=', 4],
+    ['<', 5], ['>', 5], ['<=', 5], ['>=', 5], ['+', 6], ['-', 6],
+    ['*', 7], ['/', 7], ['%', 7],
+  ]);
 
-  private parseBin(level: number): Expr {
-    if (level >= Parser.LEVELS.length) return this.parseUnary();
-    let a = this.parseBin(level + 1);
-    while (this.peekIs('op') && Parser.LEVELS[level]!.includes(this.toks[this.pos]!.v)) {
-      const op = this.next().v;
-      const b = this.parseBin(level + 1);
+  private parseBin(minPrecedence: number): Expr {
+    let a = this.parseUnary();
+    while (this.peekIs('op')) {
+      const op = this.toks[this.pos]!.v;
+      const precedence = Parser.BINARY_PRECEDENCE.get(op);
+      if (precedence === undefined || precedence < minPrecedence) break;
+      this.pos++;
+      const b = this.parseBin(precedence + 1);
       a = { k: 'bin', op, a, b };
     }
     return a;

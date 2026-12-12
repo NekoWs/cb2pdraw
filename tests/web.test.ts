@@ -1,14 +1,14 @@
 /**
  * Web workbench pure-logic tests (DOM-free): Mode B flattening, comment
- * stripping, preset zero-error compilation, highlighter losslessness, and the
+ * stripping, fixture compilation, highlighter losslessness, and the
  * zh-CN UI-shell helpers (seed parsing, status/badge labels, gutter counting).
  * The src/web/lib modules are importable here because they never touch
  * document/window; the DOM wiring itself lives in src/web/main.ts.
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 
-import { PRESETS } from '../src/web/lib/presets.js';
 import { isCommentLine, stripCommentLines, toSingleLine } from '../src/web/lib/format.js';
 import { highlightLine } from '../src/web/lib/highlight.js';
 import { compile, DEFAULT_SEED } from '../src/web/lib/compile.js';
@@ -23,6 +23,7 @@ import {
   statusOf,
 } from '../src/web/lib/shell.js';
 
+const fixture = readFileSync(new URL('../fixtures/sample.mcfunction', import.meta.url), 'utf8');
 const opts = { mode: 'faithful' as const, seed: DEFAULT_SEED, format: 'A' as const };
 
 describe('ParticleViewer link size', () => {
@@ -66,61 +67,38 @@ describe('format: Mode B single-line flattening', () => {
     expect(isCommentLine('pdraw particle a')).toBe(false);
   });
 
-  it('Mode B output for every preset: no comments, no continuations, one line per command', () => {
-    for (const preset of PRESETS) {
-      const outcome = compile(preset.source, { ...opts, format: 'B' });
-      const lines = outcome.output.split('\n');
-      for (const line of lines) {
-        expect(isCommentLine(line)).toBe(false);
-        expect(line.trimEnd().endsWith('\\')).toBe(false);
-      }
-      expect(lines).toHaveLength(outcome.commandCount);
+  it('compiles the fixture without comments or continuations, one line per command', () => {
+    const outcome = compile(fixture, { ...opts, format: 'B' });
+    const lines = outcome.output.split('\n');
+    expect(outcome.errorCount).toBe(0);
+    for (const line of lines) {
+      expect(isCommentLine(line)).toBe(false);
+      expect(line.trimEnd().endsWith('\\')).toBe(false);
     }
+    expect(outcome.commandCount).toBeGreaterThan(0);
+    expect(lines).toHaveLength(outcome.commandCount);
   });
 });
 
-describe('presets transpile without errors', () => {
-  it.each(PRESETS.map((preset) => [preset.id, preset.source] as const))(
-    '%s → 0 errors, ≥1 command, non-empty Mode A output',
-    (_id, source) => {
-      const outcome = compile(source, opts);
-      expect(outcome.errorCount).toBe(0);
-      expect(outcome.commandCount).toBeGreaterThanOrEqual(1);
-      expect(outcome.output.trim()).not.toBe('');
-      // Mode A keeps the `#` provenance header (ParticleViewer-readable).
-      expect(outcome.raw.startsWith('#')).toBe(true);
-    },
-  );
-
-  it('provides at least four presets covering curve / velocity / color / mixed', () => {
-    expect(PRESETS.length).toBeGreaterThanOrEqual(4);
-    const ids = PRESETS.map((preset) => preset.id);
-    for (const required of ['curve', 'velocity', 'color-alpha', 'mixed']) {
-      expect(ids).toContain(required);
-    }
-  });
-
-  it('Mode A mixed preset uses continuations, comments and dotted namespaces', () => {
-    const mixed = PRESETS.find((preset) => preset.id === 'mixed');
-    expect(mixed).toBeDefined();
-    const outcome = compile(mixed?.source ?? '', opts);
-    expect(outcome.output).toContain('\\');
-    expect(outcome.output).toContain('#');
-    expect(outcome.output).toContain('pdraw particle compose');
-    // Form A `where` predicates reference the sample.* runtime namespace.
-    expect(outcome.output).toContain('sample.pos.x');
+describe('format: Mode A multiline output', () => {
+  it('compiles the fixture with comments, continuations and dotted namespaces', () => {
+    const outcome = compile(fixture, opts);
+    expect(outcome.errorCount).toBe(0);
+    expect(outcome.commandCount).toBeGreaterThan(0);
+    expect(outcome.output).toBe(outcome.raw);
+    expect(outcome.output).toMatch(/^# cb2pdraw output/);
+    expect(outcome.output).toContain('# --- comment units');
+    expect(outcome.output).toContain('\\\n');
+    expect(outcome.output).toContain('pdraw particle emitter');
+    expect(outcome.output).toContain('sample.index');
   });
 });
 
 describe('highlighter', () => {
-  it('is lossless on every preset output line (both formats)', () => {
-    for (const preset of PRESETS) {
-      for (const format of ['A', 'B'] as const) {
-        const outcome = compile(preset.source, { ...opts, format });
-        for (const line of outcome.output.split('\n')) {
-          expect(highlightLine(line).map((seg) => seg.text).join('')).toBe(line);
-        }
-      }
+  it.each(['A', 'B'] as const)('is lossless on fixture output in format %s', (format) => {
+    const outcome = compile(fixture, { ...opts, format });
+    for (const line of outcome.output.split('\n')) {
+      expect(highlightLine(line).map((seg) => seg.text).join('')).toBe(line);
     }
   });
 

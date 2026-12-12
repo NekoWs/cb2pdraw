@@ -43,7 +43,7 @@ export function toSingleLine(text: string): string {
   };
 
   for (const raw of text.split('\n')) {
-    const line = raw.replace(/\s+$/, '');
+    const line = raw.trimEnd();
     if (pending === null) {
       // Drop blank and comment lines only between commands.
       if (line.trim() === '' || isCommentLine(line)) continue;

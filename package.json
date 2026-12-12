@@ -24,6 +24,7 @@
     "dev:web": "vite",
     "typecheck:web": "tsc -p tsconfig.web.json",
     "test": "vitest run",
+    "bench": "vitest bench --run tests/compile.bench.ts",
     "test:watch": "vitest",
     "cb2pdraw": "node dist/cli/index.js"
   },

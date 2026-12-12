@@ -26,6 +26,7 @@ import {
 } from './expr.js';
 import type { ConditionalUnit, NormalUnit, ParsedUnit, ParameterUnit, SpawnCommon } from './commands.js';
 import { extractCommon, mapChildren, walkFormula, type Definition, type FormulaUse, type Phase } from './formula-optimization.js';
+import { finiteSurface } from './surface-bounds.js';
 
 const MAX_RATE = 1_048_576;
 const MAX_SAMPLES = 2_147_483_647;
@@ -120,6 +121,7 @@ export function particleRef(idRaw: string, line: number, diags: Diagnostic[], on
 }
 
 class Lowering {
+  plan?: CommandPlan;
   readonly lets = new Map<string, Definition>();
   readonly once = new DiagOnce();
   private version = 0;
@@ -160,7 +162,7 @@ class Lowering {
 
   optimize(expr: Expr): Expr {
     if (this.options.mode !== 'optimized') return expr;
-    return optimizeNorms(expr, this.scalarInput);
+    return optimizeNorms(foldArithmetic(expr), this.scalarInput);
   }
 
   /** Materialize definitions read by later statements. Unused definitions are discarded at emission. */
@@ -206,6 +208,7 @@ class Lowering {
 }
 
 function liveDefinitions(roots: Iterable<Expr>, definitions: ReadonlyMap<string, Expr>): Set<string> {
+  if (!definitions.size) return new Set();
   const pending = [...roots];
   const live = new Set<string>();
   while (pending.length > 0) {
@@ -222,6 +225,49 @@ function liveDefinitions(roots: Iterable<Expr>, definitions: ReadonlyMap<string,
 
 function definitionValues(definitions: Iterable<Definition>): Formulas {
   return new Map([...definitions].map(({ name, expr }) => [name, expr]));
+}
+
+// Only fold arithmetic with identical double semantics in both targets. A
+// negative zero would be lost by fmt(), and can affect atan2 and division.
+function foldArithmetic(expr: Expr): Expr {
+  if (expr.k === 'id' || expr.k === 'num') return expr;
+  const e = mapChildren(expr, foldArithmetic);
+  if (e.k === 'un' && e.op === '-' && e.e.k === 'num' && e.e.v !== 0) return num(-e.e.v);
+  if (e.k !== 'bin' || e.a.k !== 'num' || e.b.k !== 'num') return e;
+  const a = e.a.v, b = e.b.v;
+  const value = e.op === '+' ? a + b : e.op === '-' ? a - b : e.op === '*' ? a * b : e.op === '/' ? a / b : NaN;
+  return Number.isFinite(value) && !Object.is(value, -0) ? num(value) : e;
+}
+
+/** Inline single-use aliases and short scalar arithmetic after sharing. Never
+ * duplicate a computation or turn a chain of assignments into a deep tree. */
+function inlineShortLets(defs: Definition[], roots: FormulaUse[]): Definition[] {
+  if (!defs.length) return defs;
+  const candidates: Formulas = new Map();
+  const leaf = (e: Expr) => e.k === 'num' || e.k === 'id';
+  for (const { name, expr } of defs) {
+    if (leaf(expr) || (expr.k === 'bin' && ['+', '-', '*'].includes(expr.op) && leaf(expr.a) && leaf(expr.b))) {
+      candidates.set(name, expr);
+    }
+  }
+  if (!candidates.size) return defs;
+  // Keep intermediates used in other definitions. This also bounds expansion.
+  for (const { expr } of defs) {
+    for (const node of walkFormula(expr)) if (node.k === 'id') candidates.delete(node.name);
+  }
+  const used = new Set<string>();
+  for (const { expr } of roots) {
+    for (const node of walkFormula(expr)) {
+      if (node.k !== 'id' || !candidates.has(node.name)) continue;
+      if (used.has(node.name)) candidates.delete(node.name);
+      used.add(node.name);
+    }
+  }
+  if (!candidates.size) return defs;
+  const rewritten = roots.map(({ expr }) => rewriteFormula(expr, candidates));
+  if (rewritten.some(expr => printFormula(expr).length > MAX_FORMULA_LENGTH)) return defs;
+  roots.forEach((root, i) => { root.expr = rewritten[i]!; });
+  return defs.filter(({ name }) => !candidates.has(name));
 }
 
 function rewriteFormula(expr: Expr, aliases: ReadonlyMap<string, Expr>, sampledProgress?: Expr): Expr {
@@ -260,6 +306,21 @@ function continuation(lines: string[]): string[] {
 
 function emitted(lines: string[]): UnitEmit {
   return { lines, commands: 1 };
+}
+
+// The line number and origin are the only per-placement parts of a spawn.
+// Keep these separate from user formulas, comments and diagnostic text.
+interface CommandPlan {
+  kind: 'emitter' | 'compose';
+  parts: string[];
+}
+
+function renderPlan(unit: SpawnCommon, line: number, { kind, parts }: CommandPlan): UnitEmit {
+  const name = `cb_${unit.family === 'conditional' ? 'cond' : unit.family}_${line}`;
+  const header = `pdraw particle ${kind} ${name} at ${unit.posTokens.join(' ')}`;
+  if (kind === 'compose') return emitted(continuation([header + ' {', ...parts]));
+  const command = header + ' ' + parts.join(' ');
+  return emitted(command.length <= 360 ? [command] : continuation([header, ...parts.map(part => '  ' + part)]));
 }
 
 function groupNames(raw: string | undefined, lower: Lowering): string[] {
@@ -329,12 +390,11 @@ function sources(program: Program): Set<string> {
 }
 
 /** Only names read before the first assignment need a value from the previous tick. */
-function readBeforeWrite(program: Program): Set<string> {
-  const { firstRead, firstWrite } = scanWriteReadOrder(program);
+function readBeforeWrite(program: Program, { firstRead, firstWrite } = scanWriteReadOrder(program)): Set<string> {
   return new Set([...firstWrite].flatMap(([name, index]) => (firstRead.get(name) ?? Infinity) <= index ? [name] : []));
 }
 
-function motion(unit: SpawnCommon, lower: Lowering, spawn: Formulas, normalizeU?: Expr) {
+function motion(unit: SpawnCommon, lower: Lowering, spawn: Formulas, normalizeU?: Expr, parsed?: Program) {
   const move: Formulas = new Map();
   const states: Formulas = new Map();
   if (!unit.expression) {
@@ -345,7 +405,7 @@ function motion(unit: SpawnCommon, lower: Lowering, spawn: Formulas, normalizeU?
     return { move, states, kill: undefined };
   }
 
-  const program = parseExpression(unit.expression);
+  const program = parsed ?? parseExpression(unit.expression);
   const reads = initialReads(unit, unit.color ?? WHITE);
   setPositionReads(reads, 'pos', 'initial.pos');
   reads.set('age', age);
@@ -401,6 +461,7 @@ function motion(unit: SpawnCommon, lower: Lowering, spawn: Formulas, normalizeU?
     });
   }
 
+  if (!states.size) return { move, states, kill };
   const live = liveDefinitions([...move.values(), ...(kill ? [kill] : [])], new Map([...definitionValues(lower.lets.values()), ...states]));
   for (const [state, rhs] of states) {
     if (live.has(state)) move.set(state, rhs);
@@ -410,7 +471,7 @@ function motion(unit: SpawnCommon, lower: Lowering, spawn: Formulas, normalizeU?
 }
 
 interface Emitter {
-  name: string;
+  motionProgram?: Program;
   sample: string;
   candidates: number;
   rate?: number;
@@ -424,18 +485,19 @@ function block(name: string, fields: Iterable<readonly [string, Expr]>): string 
   return `${name} { ${[...fields].map(([target, value]) => `${target} = ${printFormula(value)}`).join('; ')} }`;
 }
 
-function staticCompose(unit: SpawnCommon, lower: Lowering, name: string, draw: string, lets: string[] = []): UnitEmit {
+function staticCompose(unit: SpawnCommon, lower: Lowering, draw: string, lets: string[] = []): UnitEmit {
   const [r, g, b, a] = (unit.color ?? WHITE).map((value) => fmt(clampColor(value)));
   const texture = lower.texture(unit);
   const life = lower.lifetime(unit.age);
-  return emitted(continuation([
-    `pdraw particle compose ${name} at ${unit.posTokens.join(' ')} {`,
+  const parts = [
     ...lets.map((statement) => `  ${statement}`),
     `  ${draw}`,
     `  look { texture ${texture}; color = rgb(${r}, ${g}, ${b}); alpha = ${a}; glow none }`,
     ...(life === undefined ? [] : [`  life ${life}`]),
     '}',
-  ]));
+  ];
+  lower.plan = { kind: 'compose', parts };
+  return renderPlan(unit, lower.line, lower.plan);
 }
 
 function staticLookColor(spawn: Formulas, move: Formulas, definitions: Definition[], roots: FormulaUse[]): string {
@@ -479,23 +541,32 @@ function flat(unit: SpawnCommon, lower: Lowering, plan: Emitter): UnitEmit {
   const groups = plan.groups ?? groupNames(unit.group, lower);
   const texture = lower.texture(unit);
   const life = lower.lifetime(unit.age);
-  const { move, states, kill } = motion(unit, lower, spawn, normalizeU);
+  const { move, states, kill } = motion(unit, lower, spawn, normalizeU, plan.motionProgram);
   const filterUse: FormulaUse[] = filter ? [{ expr: filter, phase: 'birth' }] : [];
   const killUse: FormulaUse[] = kill ? [{ expr: kill, phase: 'motion' }] : [];
   const definitions = [...lower.lets.values()];
   const definitionMap = definitionValues(definitions);
   const live = (roots: FormulaUse[]) => liveDefinitions(roots.map(({ expr }) => expr), definitionMap);
   const moveUses = fieldUses(move, 'motion');
-  const originalRoots = [...fieldUses(spawn, 'birth'), ...filterUse, ...killUse, ...moveUses];
-  const originalLive = live(originalRoots);
-  const color = staticLookColor(spawn, move, definitions.filter(({ name }) => originalLive.has(name)), originalRoots);
-  const spawnUses = fieldUses(spawn, 'birth');
-  const roots = [...spawnUses, ...filterUse, ...killUse, ...moveUses];
-  const needed = live(roots);
-  let lets = definitions.filter(({ name }) => needed.has(name));
-  if (lower.options.mode === 'optimized') lets = extractCommon(lets, roots, lower.scalarInput);
+  let spawnUses = fieldUses(spawn, 'birth');
+  let roots = [...spawnUses, ...filterUse, ...killUse, ...moveUses];
+  const liveLets = () => {
+    if (!definitions.length) return definitions;
+    const needed = live(roots);
+    return definitions.filter(({ name }) => needed.has(name));
+  };
+  let lets = liveLets();
+  const color = staticLookColor(spawn, move, lets, roots);
+  if (spawn.size !== spawnUses.length) {
+    spawnUses = fieldUses(spawn, 'birth');
+    roots = [...spawnUses, ...filterUse, ...killUse, ...moveUses];
+    lets = liveLets();
+  }
+  if (lower.options.mode === 'optimized' && (unit.family !== 'normal' || unit.expression) && roots.some(({ expr }) => expr.k !== 'num')) {
+    lets = extractCommon(lets, roots, lower.scalarInput);
+    lets = inlineShortLets(lets, roots);
+  }
   const parts = [
-    `pdraw particle emitter ${plan.name} at ${unit.posTokens.join(' ')}`,
     plan.sample,
     ...groups.map((group) => `with group ${group}`),
     ...[...states.keys()].map((state) => `with state ${state} 0`),
@@ -515,8 +586,8 @@ function flat(unit: SpawnCommon, lower: Lowering, plan: Emitter): UnitEmit {
     lower.note(DIAG.BURST_BATCHED, `${candidates} candidates will be processed in batches of up to ${rate} per tick`, 'info');
   }
   parts.push(`rate ${rate >= candidates ? 'all' : rate} max all burst instanced`);
-  const command = parts.join(' ');
-  return emitted(command.length <= 360 ? [command] : continuation(parts.map((part, i) => i === 0 ? part : '  ' + part)));
+  lower.plan = { kind: 'emitter', parts };
+  return renderPlan(unit, lower.line, lower.plan);
 }
 
 function skip(unit: { text?: string }, lower: Lowering, code: string, reason: string): UnitEmit {
@@ -540,22 +611,28 @@ function normal(unit: NormalUnit, lower: Lowering): UnitEmit {
   const count = limitedCount(unit.count, Math.min(lower.options.maxEmissionRate, MAX_RATE), lower);
   const spawn: Formulas = new Map();
   addHeaderColor(spawn, unit.color ?? WHITE);
+  const optimized = lower.options.mode === 'optimized';
+  let seed = bin('*', id('sample.index'), num(7919));
+  if (optimized && unit.range.filter(v => v !== 0).length >= 2) {
+    lower.lets.set('cb_seed', { name: 'cb_seed', expr: seed, phase: 'birth' });
+    seed = id('cb_seed');
+  }
+  const turn = optimized ? id('TAU') : bin('*', num(2), id('PI'));
   for (const [index, axis] of AXES.entries()) {
     const std = unit.range[index]!;
     if (std === 0) continue;
     const salt = lower.options.seed + 2 * index;
-    const seed = bin('*', id('sample.index'), num(7919));
     const a = call('rand', bin('+', seed, num(salt)));
     const b = call('rand', bin('+', seed, num(salt + 1)));
     const radius = call('sqrt', bin('*', num(-2), call('ln', call('max', a, num(1e-12)))));
-    const angle = bin('*', bin('*', num(2), id('PI')), b);
+    const angle = bin('*', turn, b);
     spawn.set(`pos.${axis}`, bin('*', bin('*', radius, call('cos', angle)), num(std)));
   }
-  return flat(unit, lower, { name: `cb_normal_${lower.line}`, sample: `sample count ${count}`, candidates: count, spawn });
+  return flat(unit, lower, { sample: `sample count ${count}`, candidates: count, spawn });
 }
 
 function parameterCompose(
-  unit: ParameterUnit, lower: Lowering, name: string, count: number,
+  unit: ParameterUnit, lower: Lowering, count: number,
   position: Expr, sampleTime: Expr, normalizeU: Expr | undefined,
 ): UnitEmit | undefined {
   const live = liveDefinitions([position], definitionValues(lower.lets.values()));
@@ -589,14 +666,15 @@ function parameterCompose(
   }
   const root: FormulaUse = { expr: rewrite(position), phase: 'birth' };
   const lets: string[] = [];
-  for (const { name: target, expr } of extractCommon(retained, [root], lower.scalarInput)) {
+  const shared = extractCommon(retained, [root], lower.scalarInput);
+  for (const { name: target, expr } of inlineShortLets(shared, [root])) {
     const value = printFormula(expr);
     if (value.length > MAX_FORMULA_LENGTH) return;
     lets.push(`let ${target} = ${value};`);
   }
   const curve = printFormula(root.expr);
   if (curve.length > MAX_FORMULA_LENGTH) return;
-  return staticCompose(unit, lower, name, `draw curve ${curve} render points samples ${count}`, lets);
+  return staticCompose(unit, lower, `draw curve ${curve} render points samples ${count}`, lets);
 }
 
 function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
@@ -636,7 +714,8 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
 
   if (unit.paramExpr) {
     const program = parseExpression(unit.paramExpr);
-    const preceding = readBeforeWrite(program);
+    const order = scanWriteReadOrder(program);
+    const preceding = readBeforeWrite(program, order);
     if ([...preceding].some((name) => name !== 't' && (!MOD_FIELDS.has(name) || positions.has(name) || rgba && COLOR_FIELDS.has(name)))) {
       lower.note(DIAG.SAMPLE_STATE, 'parameter expression reads a value before writing it; each sample starts with its own defaults');
     }
@@ -672,7 +751,9 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
           return;
         }
         writes.set(target, rhs);
-        reads.set(target, lower.bind(target, rhs));
+        if (lower.options.mode !== 'optimized' || order.everRead.has(target) || (polar && positions.has(target))) {
+          reads.set(target, lower.bind(target, rhs));
+        }
       });
     }
   }
@@ -685,7 +766,6 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
   const distance = reads.get('dis')!;
   const azimuth = reads.get('s1')!;
   const elevation = reads.get('s2')!;
-  const name = `cb_${unit.family}_${lower.line}`;
   if (canCompose && !lower.once.has(DIAG.SAMPLE_STATE)) {
     let position: Expr;
     if (polar) {
@@ -701,7 +781,7 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
     } else {
       position = call('vec3', ...AXES.map((axis) => writes.get(axis) ?? zero));
     }
-    const composed = parameterCompose(unit, lower, name, count, position, sampleTime, normalizeU);
+    const composed = parameterCompose(unit, lower, count, position, sampleTime, normalizeU);
     if (composed !== undefined) return composed;
   }
 
@@ -731,7 +811,7 @@ function parameter(unit: ParameterUnit, lower: Lowering): UnitEmit {
     rate = Math.min(maximum, Math.max(1, unit.cpt));
     if (rate !== unit.cpt) lower.note(DIAG.COUNTCLAMP, `cpt=${unit.cpt} clamped to ${rate}`, 'warning', DIAG.COUNTCLAMP + '|rate');
   }
-  return flat(unit, lower, { name, sample, candidates: count, rate, spawn, normalizeU });
+  return flat(unit, lower, { sample, candidates: count, rate, spawn, normalizeU });
 }
 
 interface GridAxis {
@@ -757,15 +837,68 @@ function conjuncts(expr: Expr): Expr[] {
   return [expr];
 }
 
-function narrowBand(expr: Expr): { axis: string; center: Expr; width: number; inclusive: boolean } | undefined {
+function axisBand(expr: Expr): { axis: string; center: Expr; width: number; inclusive: boolean } | undefined {
   if (expr.k !== 'bin' || (expr.op !== '<' && expr.op !== '<=') ||
       expr.a.k !== 'call' || expr.a.name !== 'abs' || expr.a.args.length !== 1) return;
   const diff = expr.a.args[0]!;
   const width = literal(expr.b);
-  if (diff.k !== 'bin' || diff.op !== '-' || width === null || width <= 0) return;
+  if (width === null || width <= 0 || !Number.isFinite(width)) return;
+  if (diff.k === 'id' && CARTESIAN.has(diff.name)) return { axis: diff.name, center: zero, width, inclusive: expr.op === '<=' };
+  if (diff.k !== 'bin' || diff.op !== '-') return;
   if (diff.a.k === 'id' && CARTESIAN.has(diff.a.name)) return { axis: diff.a.name, center: diff.b, width, inclusive: expr.op === '<=' };
   if (diff.b.k === 'id' && CARTESIAN.has(diff.b.name)) return { axis: diff.b.name, center: diff.a, width, inclusive: expr.op === '<=' };
   return;
+}
+
+/** Locate bounds on actual grid coordinates. Reassociating (origin + i*step)
+ * + j*step may shift a point by an ulp, enough to change a later filter. */
+function trimAxis(axis: GridAxis, step: number, below: (v: number) => boolean, above: (v: number) => boolean) {
+  const { from, count } = axis;
+  if (count <= 1 || !Number.isSafeInteger(count)) return;
+  const at = (i: number) => from + i * step;
+  function first(test: (v: number) => boolean) {
+    let lo = 0, hi = count;
+    while (lo < hi) {
+      const mid = lo + Math.floor((hi - lo) / 2);
+      if (test(at(mid))) hi = mid;
+      else lo = mid + 1;
+    }
+    return lo;
+  }
+  let start = first(v => !below(v));
+  const end = first(above);
+  if (start >= end) return;
+  if (end - start > 16_384) start = 0;
+  if (start) {
+    const next = at(start);
+    for (let i = 1; i < end - start; i++) {
+      if (next + i * step !== at(start + i)) {
+        start = 0;
+        break;
+      }
+    }
+  }
+  if (!start && end === count) return;
+  const left = at(start), right = at(end - 1);
+  if (axisCount(left, right, step) !== end - start) return;
+  axis.from = left;
+  axis.to = right;
+  axis.count = end - start;
+}
+
+function trimComparison(expr: Expr, axes: GridAxis[], step: number) {
+  if (expr.k !== 'bin' || !['<', '>', '<=', '>=', '=='].includes(expr.op)) return;
+  const reversed = expr.b.k === 'id';
+  const axis = reversed ? expr.b : expr.a;
+  if (axis.k !== 'id' || !CARTESIAN.has(axis.name)) return;
+  const bound = literal(reversed ? expr.a : expr.b);
+  if (bound === null || !Number.isFinite(bound)) return;
+  const inclusive = expr.op.endsWith('=');
+  const lower = expr.op === '==' || (expr.op.startsWith('>') !== reversed);
+  const upper = expr.op === '==' || !lower;
+  trimAxis(axes[AXES.findIndex(a => a === axis.name)]!, step,
+    v => lower && (inclusive ? v < bound : v <= bound),
+    v => upper && (inclusive ? v > bound : v >= bound));
 }
 
 const GRID_FIELDS = new Set([
@@ -783,31 +916,33 @@ function optimizeGrid(
 ): Expr | undefined {
   if (predicate.length !== 1 || predicate[0]?.k !== 'expr' || [...dependencies].some((name) => !GRID_FIELDS.has(name))) return;
   if (axes.some((axis) => step <= Math.max(Math.abs(axis.from), Math.abs(axis.to)) * Number.EPSILON * 8)) return;
-  const bands = conjuncts(predicate[0].e).map(narrowBand);
-  for (const band of bands) {
-    if (!band || band.width >= step / 2) continue;
-    const index = AXES.findIndex((axis) => axis === band.axis);
-    const original = axes[index]!;
+  const bands = [];
+  for (const expr of conjuncts(predicate[0].e)) {
+    const band = axisBand(expr);
+    if (!band) {
+      trimComparison(expr, axes, step);
+      continue;
+    }
     const center = literal(band.center);
-    if (center === null || original.count <= 1 || !Number.isSafeInteger(original.count)) continue;
-    const nearest = Math.round((center - original.from) / step);
-    if (nearest < 0 || nearest >= original.count) continue;
-    const value = original.from + nearest * step;
-    const distance = Math.abs(value - center);
-    if (!(band.inclusive ? distance <= band.width : distance < band.width)) continue;
-    if ([nearest - 1, nearest + 1].some((i) => i >= 0 && i < original.count &&
-      Math.abs(original.from + i * step - center) <= band.width)) continue;
-    axes[index] = { from: value, to: value, count: 1 };
+    if (center === null) {
+      bands.push(band);
+      continue;
+    }
+    if (!Number.isFinite(center)) continue;
+    const outside = (d: number) => band.inclusive ? d > band.width : d >= band.width;
+    trimAxis(axes[AXES.findIndex(axis => axis === band.axis)]!, step,
+      v => outside(center - v), v => outside(v - center));
   }
   const [x, y, z] = axes as [GridAxis, GridAxis, GridAxis];
   if (!allowSlices || x.count * z.count > 65_536 || y.count <= 1 || !Number.isSafeInteger(y.count)) return;
   for (const band of bands) {
-    if (!band || band.axis !== 'y' || band.width >= step / 2) continue;
+    if (band.axis !== 'y' || band.width >= step / 2) continue;
     const reads = new Set<string>();
     collectReadIds(band.center, reads);
     if (!reads.size || [...reads].some((name) => name !== 'x' && name !== 'z')) continue;
 
-    // Verify that the height and reconstructed index stay finite across the slice.
+    if (finiteSurface(band.center, x, y.from, z, step)) return band.center;
+    // An inconclusive bound may still be safe on the discrete grid.
     const env = new Map<string, number>();
     let proven = true;
     for (let zi = 0; proven && zi < z.count; zi++) {
@@ -864,14 +999,15 @@ function conditional(unit: ConditionalUnit, lower: Lowering): UnitEmit {
   const staticDraw = motionProgram.length === 0 && (unit.speed ?? ZERO).every((v) => v === 0) && groups.length === 0;
   const composeScope = ![...sources(pred)].some((ref) => ['time', 'dt', 'progress', 'pos', 'color', 'initial', 'random', 'rand'].includes(ref));
 
-  const slice = lower.options.mode === 'optimized' && (original <= nativeRate || staticDraw && composeScope)
+  // Never pull a later batch's births into the first tick by shrinking the grid.
+  const slice = lower.options.mode === 'optimized' && original <= nativeRate
     ? optimizeGrid(axes, unit.step, pred, sources([...pred, ...motionProgram]), !staticDraw || !composeScope)
     : undefined;
   const count = cells();
   if (!Number.isSafeInteger(count) || count > MAX_SAMPLES) return skip(unit, lower, DIAG.GRIDHUGE, `grid has ${count} candidates; limit is ${MAX_SAMPLES}`);
-  if (count > 8192) lower.note(DIAG.GRIDBIG, `grid has ${count} candidates before filtering`, 'info');
+  const candidates = slice ? axes[0]!.count * axes[2]!.count : count;
+  if (candidates > 8192) lower.note(DIAG.GRIDBIG, `grid has ${candidates} candidates before filtering`, 'info');
 
-  const name = `cb_cond_${lower.line}`;
   const useCompose = staticDraw && composeScope && count <= MAX_RATE && (unit.age ?? 0) >= 0;
   if (useCompose) {
     const raw = predicateFormula(unit, lower, pred, 'sample.pos');
@@ -879,7 +1015,7 @@ function conditional(unit: ConditionalUnit, lower: Lowering): UnitEmit {
     const filter = raw === undefined ? undefined : composePredicate(raw, definitionValues(lower.lets.values()));
     if (raw === undefined || filter !== undefined) {
       const where = filter === undefined ? '' : ` where (${filter})`;
-      return staticCompose(unit, lower, name, `draw ${gridTokens(axes, unit.step)}${where} render points`);
+      return staticCompose(unit, lower, `draw ${gridTokens(axes, unit.step)}${where} render points`);
     }
   }
 
@@ -897,7 +1033,7 @@ function conditional(unit: ConditionalUnit, lower: Lowering): UnitEmit {
     spawn.set('pos.y', bin('+', from, bin('*', call('clamp', row, zero, num(y.count - 1)), step)));
     axes[1] = { from: 0, to: 0, count: 1 };
   }
-  return flat(unit, lower, { name, sample: `sample ${gridTokens(axes, unit.step)}`, candidates: cells(), spawn, filter, groups });
+  return flat(unit, lower, { motionProgram, sample: `sample ${gridTokens(axes, unit.step)}`, candidates, spawn, filter, groups });
 }
 
 export function emitParsedUnit(
@@ -907,7 +1043,11 @@ export function emitParsedUnit(
   options: EmitOptions,
   random: RandomState,
 ): UnitEmit {
-  const lower = new Lowering(line, diags, options, random);
+  return lowerUnit(unit, new Lowering(line, diags, options, random));
+}
+
+function lowerUnit(unit: ParsedUnit, lower: Lowering): UnitEmit {
+  const { line } = lower;
   switch (unit.kind) {
     case 'comment':
       return { lines: [unit.text], commands: 0 };
@@ -942,10 +1082,51 @@ export function emitUnit(
   options: EmitOptions,
   random: RandomState,
 ): UnitEmit {
+  return emitLine(unit, line, diags, options, random);
+}
+
+interface CachedPlan {
+  plan: CommandPlan;
+  diagnostics: Diagnostic[];
+}
+
+// Only normalize the three unquoted coordinates of a conventional spawn
+// header. An unusual spelling (e.g. a quoted particle) still matches exact
+// repeats. The marker cannot be a valid coordinate. Using the source avoids
+// copying and serializing a parsed object for every cache lookup.
+const ORIGIN = /^(particle(?:ex|x)\s+[\w-]+\s+[^\s"']+\s+)[~^\d.-]+\s+[~^\d.-]+\s+[~^\d.-]+(?=\s)/i;
+
+/** One bounded cache per file. Options, including the seed, are fixed for its lifetime. */
+export function createFileEmitter(options: EmitOptions, diags: Diagnostic[], lineCount: number) {
+  const random = makeRandomState();
+  const cache = lineCount >= 8 ? new Map<string, CachedPlan>() : undefined;
+  return (unit: ParsedUnit, line: number) => emitLine(unit, line, diags, options, random, cache);
+}
+
+function emitLine(
+  unit: ParsedUnit, line: number, diags: Diagnostic[], options: EmitOptions, random: RandomState,
+  cache?: Map<string, CachedPlan>,
+): UnitEmit {
   const start = diags.length;
   let result: UnitEmit;
   try {
-    result = emitParsedUnit(unit, line, diags, options, random);
+    if (cache && unit.text && (unit.kind === 'parameter' || unit.kind === 'conditional' || unit.kind === 'normal')) {
+      const key = unit.text.replace(ORIGIN, '$1@');
+      const hit = cache.get(key);
+      if (hit) {
+        for (const diagnostic of hit.diagnostics) diags.push({ ...diagnostic, line });
+        result = renderPlan(unit, line, hit.plan);
+      } else {
+        const before = random.occ;
+        const lower = new Lowering(line, diags, options, random);
+        result = lowerUnit(unit, lower);
+        if (lower.plan && before === random.occ && cache.size < 256) {
+          cache.set(key, { plan: lower.plan, diagnostics: diags.slice(start) });
+        }
+      }
+    } else {
+      result = emitParsedUnit(unit, line, diags, options, random);
+    }
   } catch (err) {
     if (!(err instanceof ExprParseError)) throw err;
     report(diags, line, DIAG.EXPR_PARSE, `expression parse error: ${err.message}`);

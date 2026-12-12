@@ -7,6 +7,8 @@
  * ../main.ts and stays a thin glue layer over these helpers.
  */
 
+export const DEFAULT_SEED = 20240613;
+
 /** Lifecycle state of the status badge. */
 export type BuildStatus = 'standby' | 'pass' | 'fail';
 
@@ -66,7 +68,9 @@ export function commandCountLabel(count: number): string {
  * (matching how textareas/renderers display the final empty line).
  */
 export function gutterCount(text: string): number {
-  return text === '' ? 1 : text.split('\n').length;
+  let count = 1;
+  for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) count++;
+  return count;
 }
 
 /**

@@ -35,7 +35,7 @@ export interface CompileOutcome {
   infoCount: number;
 }
 
-export const DEFAULT_SEED = 20240613;
+export { DEFAULT_SEED } from './shell.js';
 
 export function compile(source: string, options: CompileOptions): CompileOutcome {
   const result = transpileDetailed(source, { mode: options.mode, seed: options.seed });

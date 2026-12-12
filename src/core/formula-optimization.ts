@@ -11,14 +11,13 @@ export function mapChildren(expr: Expr, map: (child: Expr) => Expr): Expr {
   }
 }
 
-function childrenOf(expr: Expr): Expr[] {
+function pushChildren(expr: Expr, destination: Expr[]): void {
   switch (expr.k) {
-    case 'un': return [expr.e];
-    case 'bin': return [expr.a, expr.b];
-    case 'tern': return [expr.c, expr.a, expr.b];
-    case 'call': return expr.args;
-    case 'tuple': return expr.items;
-    default: return [];
+    case 'un': destination.push(expr.e); break;
+    case 'bin': destination.push(expr.a, expr.b); break;
+    case 'tern': destination.push(expr.c, expr.a, expr.b); break;
+    case 'call': for (const arg of expr.args) destination.push(arg); break;
+    case 'tuple': for (const item of expr.items) destination.push(item); break;
   }
 }
 
@@ -27,7 +26,7 @@ export function* walkFormula(root: Expr): IterableIterator<Expr> {
   while (pending.length > 0) {
     const expr = pending.pop()!;
     yield expr;
-    for (const child of childrenOf(expr)) pending.push(child);
+    pushChildren(expr, pending);
   }
 }
 
@@ -75,25 +74,46 @@ export function extractCommon(
 ): Definition[] {
   const indexed = new Map<string, Subexpression>();
   const nodes = new WeakMap<Expr, Subexpression>();
+  const pending: Expr[] = [];
 
   function index(expr: Expr): Subexpression {
     const cached = nodes.get(expr);
     if (cached) return cached;
 
-    const children = childrenOf(expr).map(index);
+    // Use one temporary buffer for child references. Each recursive call
+    // appends its own range and restores the buffer before returning.
+    const base = pending.length;
+    pushChildren(expr, pending);
+    const children: Subexpression[] = [];
+    let childIds = '';
+    for (let i = base; i < pending.length; i++) {
+      const child = index(pending[i]!);
+      children.push(child);
+      childIds += `${child.id},`;
+    }
+    pending.length = base;
     const label = expr.k === 'id' || expr.k === 'call' ? expr.name
       : expr.k === 'num' ? expr.text : expr.k === 'bin' || expr.k === 'un' ? expr.op : '';
-    const key = JSON.stringify([expr.k, label, ...children.map((child) => child.id)]);
+    // Labels may contain delimiters. The kind and child IDs cannot contain
+    // colons, so keeping the label last makes this key unambiguous.
+    const key = `${expr.k}:${childIds}:${label}`;
     let node = indexed.get(key);
     if (!node) {
+      let operators = Number(expr.k === 'bin' || expr.k === 'un' || expr.k === 'tern');
+      let expensive = expr.k === 'call' && EXPENSIVE.has(expr.name)
+        || expr.k === 'bin' && (expr.op === '^' || expr.op === '**');
+      let safe = safeToHoist(expr, scalarInput);
+      for (const child of children) {
+        operators += child.operators;
+        expensive ||= child.expensive;
+        safe &&= child.safe;
+      }
       node = {
         id: indexed.size,
         children,
-        operators: Number(expr.k === 'bin' || expr.k === 'un' || expr.k === 'tern')
-          + children.reduce((sum, child) => sum + child.operators, 0),
-        expensive: expr.k === 'call' && EXPENSIVE.has(expr.name) || expr.k === 'bin' && (expr.op === '^' || expr.op === '**')
-          || children.some((child) => child.expensive),
-        safe: safeToHoist(expr, scalarInput) && children.every((child) => child.safe),
+        operators,
+        expensive,
+        safe,
         uses: 0,
         phases: 0,
       };
@@ -116,6 +136,7 @@ export function extractCommon(
       child.phases |= node.phases;
     }
   }
+  if (!next) return definitions;
 
   const result: Definition[] = [];
   const emitted = new Set<string>();

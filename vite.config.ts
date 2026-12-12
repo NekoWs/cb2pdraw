@@ -6,6 +6,14 @@ import { defineConfig } from 'vite';
 export default defineConfig({
   root: 'src/web',
   base: './',
+  worker: {
+    format: 'es',
+    // Vite normally strips worker exports. Keep compile() for the main-thread fallback.
+    plugins: () => [{
+      name: 'preserve-compiler-export',
+      options: input => ({ ...input, preserveEntrySignatures: 'strict' }),
+    }],
+  },
   build: {
     outDir: '../../dist-web',
     emptyOutDir: true,

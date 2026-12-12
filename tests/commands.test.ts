@@ -65,6 +65,12 @@ describe('lexArgs', () => {
     ]);
   });
 
+  it('switches between plain slices and escaped quoted arguments without losing boundaries', () => {
+    expect(lexArgs(String.raw`"x=t""a\"b\\c" 'd\e' "" end`).map(t => t.text))
+      .toEqual(['x=t', 'a"b\\c', 'd\\e', '', 'end']);
+    expect(() => lexArgs(String.raw`"not closed\"`)).toThrow('unterminated');
+  });
+
   it('expands \\n and \\t escapes inside quotes, drops other escape backslashes', () => {
     expect(lexArgs('"a\\nb"')[0]!.text).toBe('a\nb');
     expect(lexArgs('"a\\tb"')[0]!.text).toBe('a\tb');

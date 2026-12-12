@@ -127,6 +127,14 @@ describe('parseExpression', () => {
     expect(prog[0]!.k).toBe('expr');
   });
 
+  it('reads a parenthesized expression before a tuple assignment', () => {
+    const [expression, assignment] = parseExpression('(x+1,2*y); (vx,vy)=(1,2)');
+    expect(expression).toMatchObject({
+      k: 'expr', e: { k: 'tuple', items: [{ k: 'bin', op: '+' }, { k: 'bin', op: '*' }] },
+    });
+    expect(assignment).toMatchObject({ k: 'assign', targets: ['vx', 'vy'] });
+  });
+
   it('parses assignment with a single target and value', () => {
     const prog = parseExpression('x = 1');
     expect(prog.length).toBe(1);

@@ -28,10 +28,19 @@ const KEYWORDS = new Set([
   'tick',
   'look',
   'let',
+  'spawn',
+  'filter',
+  'kill',
+  'move',
+  'rate',
+  'burst',
+  'life',
+  'render',
+  'samples',
 ]);
 
-/** Dotted runtime namespaces: sample.*, time.*, particle.* */
-const NS_RE = /\b(?:sample|time|particle)\.[\w.]*/;
+/** Dotted runtime namespaces in generated formulas. */
+const NS_RE = /\b(?:sample|time|particle|initial|pos|velocity|color)\.[\w.]*/;
 /** Integer / decimal / scientific numbers. */
 const NUM_RE = /\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/;
 /** Bare identifiers (keyword candidates). */
@@ -81,9 +90,9 @@ function tokenize(line: string): HlSegment[] {
       segments.push({ text: line.slice(last, match.index), cls: 'txt' });
     }
     let cls: HlClass = 'txt';
-    if (NS_RE.test(token)) {
+    if (match[1] !== undefined) {
       cls = 'ns';
-    } else if (/^\d/.test(token)) {
+    } else if (match[2] !== undefined) {
       cls = 'num';
     } else if (KEYWORDS.has(token)) {
       cls = 'kw';

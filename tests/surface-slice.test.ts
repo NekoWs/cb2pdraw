@@ -23,4 +23,11 @@ describe('verified flat surface slices', () => {
     expect(compile(source('2*x*x+z', 0.4, 'vy=random()'))).toContain('sample grid from -2 -4 -2 to 2 4 2');
     expect(compile(source('2*x*x+z', 0.4, 'vx=vx+0.1'))).toContain('sample grid from -2 0 -2 to 2 0 2');
   });
+
+  it('reports the candidate count after reducing a surface', () => {
+    const small = source('sin(x)+z', 0.1).replace('2 4 2', '20 4 20');
+    const large = small.replace('20 4 20', '50 4 50');
+    expect(compile(small)).not.toContain('W-GRIDBIG');
+    expect(compile(large)).toContain('grid has 10201 candidates before filtering');
+  });
 });

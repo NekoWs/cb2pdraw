@@ -5,7 +5,7 @@ Standalone TypeScript transpiler from legacy particle MOD command lines
 `/particlex` hyphenated families) to [ParticleDrawing](https://github.com/lxsgaming/VulcanCalibrator)
 `/pdraw` mcfunction command blocks.
 
-- **Spec-first**: `docs/pdraw-target-spec.md` (v1.5.0) defines the compiler contract.
+- **Spec-first**: `docs/pdraw-target-spec.md` (v1.6.0) defines the compiler contract.
   Any codegen text change goes through a spec edit + version bump + golden
   revalidation. Diagnostic codes are stable and append-only.
 - **Deterministic**: fixed default seed `20240613`; the same input always
@@ -26,13 +26,15 @@ src/
                      constant evaluation, pdraw formula translator
     codegen.ts       native emitter and compose lowering, formula bindings,
                      finite emission schedules and grid pruning
+    surface-bounds.ts  conservative bounds for narrow grid surfaces
+    formula-optimization.ts  shared expression detection and tree traversal
     diagnostics.ts   stable diagnostic code catalog (DIAG.*)
     format.ts        number formatting helpers
   cli/             thin CLI wrapper (exit codes 0/1/2, --json mode)
   web/             browser workbench — pure logic in lib/, DOM wiring in
                    main.ts, theme in styles.css, Vite entry index.html
 docs/
-  pdraw-target-spec.md   the normative spec (v1.5.0)
+  pdraw-target-spec.md   the normative spec (v1.6.0)
 fixtures/
   sample.mcfunction      multi-family compilation and diagnostic fixture
 tests/                   Vitest suites (parser, expressions, codegen,
@@ -57,6 +59,7 @@ npm run build:web      # vite build → dist-web/  (web workbench, base './')
 npm run typecheck:web  # strict DOM typecheck of src/web (no emit)
 npm run dev:web        # Vite dev server for the workbench
 npm test               # Vitest
+npm run bench          # in-memory compilation benchmarks
 ```
 
 The golden suite locks: unit/command counts, the exact header line,
@@ -86,12 +89,6 @@ cb2pdraw - [options]        (read script from stdin)
 Exit codes: `0` success (no warnings), `1` completed with warnings,
 `2` usage or I/O error.
 
-Example:
-
-```sh
-node dist/cli/index.js fixtures/sample.mcfunction --out out.mcfunction
-```
-
 ## Web workbench
 
 A static compiler workbench for trying the
@@ -100,32 +97,43 @@ and get live `/pdraw` output with diagnostics.
 
 ```sh
 npm run dev:web        # http://localhost:5173
-npm run build:web      # static site → dist-web/ (open index.html directly)
+npm run build:web      # static site → dist-web/
+npx vite preview       # serve the production files over HTTP
 ```
 
-- **Toolbar**: choose a conversion mode, a deterministic seed, or a built-in
-  preset. The readable view preserves continuation markers and diagnostic
-  comments. The single-line view shows the commands used in the download.
-- **Input panel**: paste commands, or drop or select an `.mcfunction` or `.txt` file. Diagnostics
-  link back to their source lines.
+- **Toolbar**: the browser starts empty in optimized mode. Switch to faithful
+  mode or set a deterministic seed here. The CLI and library still default to
+  faithful mode.
+- **Input panel**: paste commands, or drop or select an `.mcfunction` or `.txt`
+  file. The diagnostic panel links warnings back to the corresponding lines.
+  Compilation runs locally in a worker, with a main-thread fallback. Large
+  outputs stay selectable as plain text to avoid building a DOM node per token.
 - **Output panel**: open the current result in ParticleViewer's preview or editor
   using a compressed URL fragment, copy it, or download a Java datapack-compatible
   `.mcfunction` with one command per line. Downloads use `<input>-pdraw.mcfunction`
-  when the input came from a file.
+  when the input came from a file. Switching between readable and single-line
+  results reuses the current compilation.
 
 The compiler uses ParticleDrawing's native sampling, birth filters, movement,
 particle state and removal. Tick parameters emit each sample once at the
 requested pace. Dynamic RGBA keeps the original channel precision. Legacy
 group labels and unconditional group removal use native emitter groups.
 
-Optimized mode emits native `compose` curves for eligible static `parameter`
-and `polarparameter` commands, preserving the original parameter samples. It
+Both modes share compiled command plans for repeated placements within one
+file. Line numbers, origins and diagnostics are generated per occurrence.
+Programs consuming `random()` retain their file-wide call order.
+
+Optimized mode folds finite constant arithmetic, removes short single-use
+bindings, shares Gaussian seed calculations, and emits native `compose` curves
+for eligible static `parameter` and `polarparameter` commands. It preserves
+the original parameter samples and
 can also remove empty grid layers or reduce a thin curved surface to one
 candidate per column, preserving the original discrete birth height and
-filter. Grid expressions that depend on sample identity or random values
-keep the original grid.
+filter. Axis bounds can prune multiple layers when the remaining coordinates
+are exactly reproducible. Grids that span multiple emission batches or
+depend on sample identity or random values retain their original layout.
 
-Pure logic (formatting, highlighting, presets, compile wrapper) lives in
+Pure logic (formatting, highlighting, compile wrapper) lives in
 `src/web/lib/` and is covered by `tests/web.test.ts` without a DOM.
 
 ### GitHub Pages deployment

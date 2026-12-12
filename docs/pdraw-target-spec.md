@@ -1,6 +1,6 @@
 # cb2pdraw 代码生成规格
 
-版本 1.5.0。目标引擎以 ParticleDrawing `5afbaa9b`（网络协议 64）的源码为准，使用 ParticleViewer `b3945c9` 核验命令、预览与分享链接。两份参考仓库保持只读。涉及代码生成的行为先更新本规格，再修改编译器并重跑集成校验。
+版本 1.6.0。目标引擎以 ParticleDrawing `5afbaa9b`（网络协议 64）的源码为准，使用 ParticleViewer `b3945c9` 核验命令、预览与分享链接。两份参考仓库保持只读。涉及代码生成的行为先更新本规格，再修改编译器并重跑集成校验。
 
 ## 输入与入口
 
@@ -10,6 +10,7 @@
 - 表达式可用单双引号；双引号支持转义。有限数值和坐标在解析阶段验证。坐标支持绝对、相对和成组的本地坐标，原样传入目标引擎。
 - 尾部 `null` 用作空表达式或无分组标记。条件命令的 `null` 放行全网格。
 - 每个 legacy 拟转换单元保留源行号与原命令注释。诊断采用稳定代码并汇总到结构化结果。多组删除产生多条目标命令，计数反映实际命令条数。
+- 同一文件内可复用仅发射原点不同的编译结果。每行单独生成名称、原点、注释和诊断，任何消耗随机序号的命令都独立编译。输出头版本与本规格一致。
 
 | 家族 | 输入 |
 | --- | --- |
@@ -24,6 +25,7 @@
 
 ## 网页文件与预览
 
+- 网页以空白输入和优化模式启动，CLI 与库仍默认忠实模式。网页在本地后台线程编译，无法创建工作线程时在主线程加载同一个模块。格式切换复用最近一次编译结果。大文件可用纯文本展示，复制、下载和预览均读取完整结果。
 - 源码框接受粘贴、选择文件或拖入一个 UTF-8 `.mcfunction` 或 `.txt` 文件。下载始终生成 Java 数据包可用的 `.mcfunction`，每条命令占一行，去除续行符、注释及命令的前导 `/`，并以 LF 结尾。导入文件 `名称.mcfunction` 或 `名称.txt` 后默认下载为 `名称-pdraw.mcfunction`。
 - 打开 ParticleViewer 编辑器或预览时，分享完整的当前输出。按 `b3945c9` 的 `share-payload.ts` 将 `{ "v": 1, "c": "当前输出" }` 序列化为 UTF-8 JSON（最多 16 MiB），用 `fflate` 以 level 9 进行原始 DEFLATE 压缩，再编码为无填充的 base64url，写入 `url.hash` 的 `#p=`。预览查询参数为 `?preview=1&timeline=1`，编辑器直达链接没有查询参数。浏览器的 HTTP 请求不携带片段。ParticleViewer 预览页的 `editorLink` 清除预览选项并保留片段，编辑器重新解码同一份文本。
 - 超过载荷上限或 Chromium 导航支持的 2 MiB URL 长度时，网页提示下载 `.mcfunction` 后在 ParticleViewer 中导入。
@@ -31,6 +33,8 @@
 ## 采样与发射
 
 普通命令用 `sample count`，将非零散布降为按样本及轴分盐的 Box–Muller 高斯偏移。参数命令优先用 `sample range`，以 `sample.u` 作为位置程序的 legacy `t`；若裁剪后的浮点端点无法稳定表达所需计数，则用 `sample count` 和显式索引公式。位置程序中的裸 `u` 是归一化进度。笛卡尔位置映射到 `pos.x/y/z`；极坐标按 `dis * (cos(s2)*cos(s1), sin(s2), cos(s2)*sin(s1))` 还原。无位移轴省略。
+
+优化模式下，普通命令的高斯散布使用 `TAU` 表示一周。多个散布轴共享样本索引的乘积，各轴仍保留各自的随机种子偏移。
 
 优化模式将没有速度、运动程序、分组和跨样本状态的 `parameter` 与 `polarparameter` 转成 `compose draw curve … render points samples`。组合采样沿用原候选数，以 `起点 + 样本索引 × 步长` 还原 `t`。常量和简单采样别名直接内联，仍被坐标读取的复杂中间计算保留为 `let`。需要无限寿命或读取粒子运行时数据的位置程序继续使用发射器。
 
@@ -44,10 +48,13 @@ ParticleDrawing `5afbaa9b` 的 `render points max_gap` 可按外层 `repeat` 或
 
 优化模式在无法观察样本身份时保留原有格点并裁剪空层。满足形状和数值条件的窄曲面可改用单层候选。发射器计算每列最接近高度公式的原始离散 Y 值，随后用原条件过滤。优化仅在不跨 ParticleDrawing 批次或可保持组合采样的情况下启用。随机、样本索引、样本数、进度及无法确定依赖的程序保留网格。默认 faithful 模式保留完整候选网格。
 
+合取条件中的轴向上下界及绝对值范围可裁去连续多层，保留原过滤公式。移动起点前核对剩余每个坐标与原始计算完全一致，无法确认时保留原起点。窄曲面优先用数值范围证明高度及层索引有限，证明不了时在预算内逐点核验。
+
 ## 公式与粒子阶段
 
 - legacy `&` / `|` 映射为短路布尔运算。数值上下文里的布尔结果为 0 或 1。幂运算右结合，`%` 是带符号余数。函数及重载按引擎共同支持的参数数量校验，可等价转换的旧函数使用共同实现。无法解析或转换的标识符、标量上下文中的元组等报告诊断。
 - 公式按目标语法的优先级与结合律保留必要的括号，运算顺序沿用原表达式树。优化模式将按相同次序相加的两项或三项平方和开方写成 `hypot`。
+- 优化模式可在编译时合并有限数值常量的四则运算，保留原运算次序、负零及非有限结果的运行时行为。只使用一次的简单中间值可直接代入，避免为别名或短算式重复建立粒子变量。共享的复杂计算仍用 `let`。
 - 赋值按原顺序链接，元组右侧在提交本条赋值前读取快照。旧模组记录字段的写入可被后续语句读取，记录本身不会生成粒子运动。需要复用的中间值有独立生成名称，未被最终输出读取的声明省略。优化模式将重复的纯计算提取为按依赖顺序求值的 `let`，各阶段仍读取本阶段的粒子快照。
 - `spawn` 写动态初始 RGBA、出生位置和无运动程序时的初速度。`move` 使用粒子的当前局部位置、速度与颜色，初始位置从 `initial.pos` 读取。速度交给 ParticleDrawing 每刻积分。颜色通道约束在 0 到 1。
 - 运动的 `t` 从每颗粒子第一次移动开始，在 0 起按运动步长递增。分数步长和会跨刻读取的变量使用 `with state`；运动程序从粒子自己的状态取值。`destroy` 交给 `kill` 并跳过出生时检查，在首次满足的运动刻真正删除。
@@ -67,8 +74,8 @@ ParticleDrawing `5afbaa9b` 的 `render points max_gap` 可按外层 `repeat` 或
 
 `src/core/diagnostics.ts` 保存完整的稳定代码清单，代码只增不复用。`W-AGEINF`、`W-DESTROY`、`W-PARTICLE-STATE` 和 `W-GATED` 原有情形已经有原生实现，对应代码保留。`W-LIFECLAMP` 表示有限寿命被截断，`W-SAMPLE-STATE` 表示未复现旧模组的跨样本内存，`I-BURST-BATCHED` 表示原本一次完成的候选遍历被分到多刻。
 
-运行 `npm test`、`npm run typecheck:web` 和 `npm run build`。将 `fixtures/sample.mcfunction`、网页预设和新增回归用例按两种模式编译。每份可读结果和去续行结果都用 ParticleViewer 的 `tools/render.ts --validate-only --command-file <文件>` 通过校验。涉及出生、运动、移除或网格裁剪的变更还应核对实际帧的粒子数量、位置与颜色。
+运行 `npm test`、`npm run typecheck:web` 和 `npm run build`。将 `fixtures/sample.mcfunction` 和新增回归用例按两种模式编译。每份可读结果和去续行结果都用 ParticleViewer 的 `tools/render.ts --validate-only --command-file <文件>` 通过校验。涉及出生、运动、移除或网格裁剪的变更还应核对实际帧的粒子数量、位置与颜色。
 
-分享回归测试将五个网页预设合为数百条命令，调用实际 ParticleViewer 源码解码编辑器、预览、预览转编辑器链接，再核对恢复文本的 UTF-8 字节和解析诊断。
+分享回归测试使用含中文注释、数百条命令的测试输入，调用实际 ParticleViewer 源码解码编辑器、预览、预览转编辑器链接，再核对恢复文本的 UTF-8 字节和解析诊断。
 
 目标行为对应 ParticleDrawing 的 `doc/composed-drawing.md`、`doc/particle-commands.md`、`doc/command-v2-design.md`、`ParticleSampling.kt` 及 `RecipeRuntime.kt`。旧命令行为以 ExParticle 的 `ParameterCommand`、`ParticleUtil`、`GroupUtil` 和 `CodeGen` 为参考。
